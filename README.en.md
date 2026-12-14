@@ -27,6 +27,22 @@ Then open it normally. No Squirrel installed yet? The in-app 4-step wizard walks
 
 No prebuilt Windows / Linux packages yet, and those platforms are not verified on real hardware — build from source and test yourself.
 
+## Screenshots
+
+![Overview & Doctor](docs/screenshots/overview.png)
+
+![Schemas & dictionaries](docs/screenshots/schemas.png)
+
+![Input settings](docs/screenshots/input.png)
+
+![My phrases](docs/screenshots/phrases.png)
+
+![Appearance & keys](docs/screenshots/appearance.png)
+
+![Backup & sync](docs/screenshots/backup.png)
+
+![Settings](docs/screenshots/settings.png)
+
 ## Platform support
 
 | Platform | Rime frontend | Status |

@@ -25,6 +25,22 @@ sudo xattr -dr com.apple.quarantine "/Applications/鼠管家.app"
 
 Windows / Linux 暂未提供预编译包，尚未实机测试，请自行从源码构建测试。
 
+## 截图
+
+![总览与健康检查](docs/screenshots/overview.png)
+
+![方案与词库](docs/screenshots/schemas.png)
+
+![输入设置](docs/screenshots/input.png)
+
+![我的词](docs/screenshots/phrases.png)
+
+![外观与按键](docs/screenshots/appearance.png)
+
+![备份与同步](docs/screenshots/backup.png)
+
+![设置](docs/screenshots/settings.png)
+
 ## 平台支持状态
 
 | 平台 | 输入法前端 | 状态 |
