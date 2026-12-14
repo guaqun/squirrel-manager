@@ -1,0 +1,9 @@
+{
+  "name": "鼠管家",
+  "slug": "squirrel-manager",
+  "identifier": "com.guaqun.squirrelmanager",
+  "version": "0.1.0",
+  "icon": "resources/icon.png",
+  "main": ".",
+  "out": "build"
+}
