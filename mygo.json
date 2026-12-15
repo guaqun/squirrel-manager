@@ -2,7 +2,7 @@
   "name": "鼠管家",
   "slug": "squirrel-manager",
   "identifier": "com.guaqun.squirrelmanager",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "icon": "resources/icon.png",
   "main": ".",
   "out": "build"
