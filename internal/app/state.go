@@ -154,6 +154,7 @@ type State struct {
 	ConfirmUpdatePlan *ui.Signal[bool]
 	LastUpdateReport  *ui.Signal[catalog.UpdateReport]
 	HasUpdateReport   *ui.Signal[bool]
+	updateReportGen   uint64
 
 	// M2: Squirrel install / upgrade dialogs
 	ConfirmSquirrelInstall *ui.Signal[bool]
@@ -180,6 +181,7 @@ type State struct {
 	SyncStepStatus     *ui.Signal[string]
 	SyncResult         *ui.Signal[rime.SyncResult]
 	HasSyncResult      *ui.Signal[bool]
+	syncResultGen      uint64
 	SyncBackendMode    *ui.Signal[int] // 0=Local, 1=S3, 2=WebDAV
 	DetectedCloudDirs  *ui.Signal[[]syncbackend.DetectedCloudDir]
 	TestingConnection  *ui.Signal[bool]
@@ -1179,7 +1181,16 @@ func (st *State) ConfirmApplyRimeIceUpdate(c *ui.Context) {
 				return
 			}
 			st.LastUpdateReport.Set(rep)
+			st.updateReportGen++
+			repGen := st.updateReportGen
 			st.HasUpdateReport.Set(true)
+			time.AfterFunc(3*time.Second, func() {
+				c.Post(func() {
+					if st.updateReportGen == repGen {
+						st.HasUpdateReport.Set(false)
+					}
+				})
+			})
 			st.RollbackCandidateID.Set(rep.SnapshotID)
 			st.PendingDeploy.Set(true)
 			st.recordWatchedMtimes(paths.RimeDir)
@@ -1648,8 +1659,7 @@ func (st *State) EnableOrSaveAndSync(c *ui.Context, force bool) {
 			st.BusyMessage.Set("")
 			st.busyCancel = nil
 			st.SyncStepStatus.Set("")
-			st.SyncResult.Set(res)
-			st.HasSyncResult.Set(true)
+			st.setSyncResult(c, res)
 			st.appendLog("词库同步结果", res.Message+" · "+res.Detail, res.Outcome == rime.SyncFailed)
 			switch res.Outcome {
 			case rime.SyncSuccess:
@@ -1727,8 +1737,7 @@ func (st *State) RunSync(c *ui.Context) {
 						Detail:  fmt.Sprintf("拉取 %d 个文件 · 推送 %d 个文件 · 跳过未变更 %d 个", summary.Pulled, summary.Pushed, summary.Skipped),
 					}
 				}
-				st.SyncResult.Set(res)
-				st.HasSyncResult.Set(true)
+				st.setSyncResult(c, res)
 				st.appendLog("远端同步结果", res.Message+" · "+res.Detail, res.Outcome == rime.SyncFailed)
 				c.Toast(res.Message)
 				st.Refresh(c)
@@ -1754,8 +1763,7 @@ func (st *State) RunSync(c *ui.Context) {
 		c.Post(func() {
 			st.BusyMessage.Set("")
 			st.busyCancel = nil
-			st.SyncResult.Set(res)
-			st.HasSyncResult.Set(true)
+			st.setSyncResult(c, res)
 			st.appendLog("词库同步结果", res.Message+" · "+res.Detail, res.Outcome == rime.SyncFailed)
 			switch res.Outcome {
 			case rime.SyncSuccess:
@@ -2575,5 +2583,23 @@ func (st *State) SaveScheduleSettings(c *ui.Context) {
 		c.Toast("已开启" + desc + "（关闭鼠管家也会按时执行）")
 	} else {
 		c.Toast("已关闭定时自动同步")
+	}
+}
+
+// setSyncResult updates the sync banner and auto-dismisses it after 3s when Outcome == SyncSuccess.
+// Errors and warnings remain visible until manually dismissed.
+func (st *State) setSyncResult(c *ui.Context, res rime.SyncResult) {
+	st.SyncResult.Set(res)
+	st.syncResultGen++
+	gen := st.syncResultGen
+	st.HasSyncResult.Set(true)
+	if res.Outcome == rime.SyncSuccess {
+		time.AfterFunc(3*time.Second, func() {
+			c.Post(func() {
+				if st.syncResultGen == gen {
+					st.HasSyncResult.Set(false)
+				}
+			})
+		})
 	}
 }
