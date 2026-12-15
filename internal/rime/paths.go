@@ -12,7 +12,7 @@ const (
 	// AppNameEn is the English display name of the application.
 	AppNameEn = "Squirrel Manager"
 	// AppVersion is the current application version.
-	AppVersion = "1.0.2"
+	AppVersion = "1.0.3"
 	// EnvRimeDir overrides the default ~/Library/Rime directory for testing/debugging.
 	EnvRimeDir = "SQUIRREL_MANAGER_RIME_DIR"
 )
