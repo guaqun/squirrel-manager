@@ -142,12 +142,16 @@ func (w *WebDAVClient) ensureDir(ctx context.Context, relDir string) error {
 		}
 		cur += "/" + url.PathEscape(seg)
 
-		// 1. Check if directory already exists via PROPFIND Depth: 0
+		// 1. Check if directory already exists via PROPFIND Depth: 0 (RFC 4918 returns 207 Multi-Status)
+		dirNotFound := false
 		chkResp, chkErr := w.doRequest(ctx, "PROPFIND", cur+"/", nil, map[string]string{"Depth": "0"})
 		if chkErr == nil {
 			_ = chkResp.Body.Close()
-			if chkResp.StatusCode >= 200 && chkResp.StatusCode < 300 {
+			if chkResp.StatusCode == http.StatusMultiStatus {
 				continue
+			}
+			if chkResp.StatusCode == http.StatusNotFound {
+				dirNotFound = true
 			}
 		}
 
@@ -171,16 +175,18 @@ func (w *WebDAVClient) ensureDir(ctx context.Context, relDir string) error {
 			resp = resp2
 		}
 
-		// 201 Created, 200 OK, 204 No Content, 405 Method Not Allowed (already exists) are all OK
-		if resp.StatusCode == http.StatusCreated || resp.StatusCode == http.StatusOK ||
-			resp.StatusCode == http.StatusNoContent || resp.StatusCode == http.StatusMethodNotAllowed {
+		// 201 Created / 200 OK / 204 No Content mean created; 405 only means "already exists" if PROPFIND didn't say 404.
+		if resp.StatusCode == http.StatusCreated || resp.StatusCode == http.StatusOK || resp.StatusCode == http.StatusNoContent {
+			continue
+		}
+		if resp.StatusCode == http.StatusMethodNotAllowed && !dirNotFound {
 			continue
 		}
 		detail := strings.TrimSpace(string(bodyBytes))
 		if detail != "" {
 			return fmt.Errorf("WebDAV 自动创建目录 %s 失败（HTTP %d: %s）", built, resp.StatusCode, detail)
 		}
-		return fmt.Errorf("WebDAV 自动创建目录 %s 失败（HTTP %d，请检查该 WebDAV 账号是否有写入/建目录权限或路径是否需要包含 /dav）", built, resp.StatusCode)
+		return fmt.Errorf("WebDAV 自动创建目录 %s 失败（HTTP %d，请确认该账号有写入权限，且 WebDAV 地址/前缀指向可写的共享目录而非只读根目录）", built, resp.StatusCode)
 	}
 	return nil
 }
