@@ -71,6 +71,7 @@ type State struct {
 	DeployStage         *ui.Signal[string]
 	DeployResult        *ui.Signal[rime.DeployResult]
 	HasDeployResult     *ui.Signal[bool]
+	deployResultGen     uint64
 	RollbackCandidateID *ui.Signal[string]
 	deployCancel        context.CancelFunc
 
@@ -844,6 +845,8 @@ func (st *State) runDeployInternal(c *ui.Context, restoreInputSourceID string) {
 			st.DeployStage.Set("")
 			st.deployCancel = nil
 			st.DeployResult.Set(res)
+			st.deployResultGen++
+			resultGen := st.deployResultGen
 			st.HasDeployResult.Set(true)
 
 			failed := res.Outcome == rime.DeployFailed
@@ -854,6 +857,13 @@ func (st *State) runDeployInternal(c *ui.Context, restoreInputSourceID string) {
 				st.PendingDeploy.Set(false)
 				st.RollbackCandidateID.Set("")
 				c.Toast("重新部署成功，配置已生效")
+				time.AfterFunc(3*time.Second, func() {
+					c.Post(func() {
+						if st.deployResultGen == resultGen {
+							st.HasDeployResult.Set(false)
+						}
+					})
+				})
 			case rime.DeployNoChange:
 				c.Toast("未检测到编译产物变化，请查看顶部提示")
 			case rime.DeployCanceled:
