@@ -42,7 +42,7 @@ func backupView(st *State) {
 								ui.Text("未保存").Style(pillWarn)
 							}
 						})
-						ui.Text("用户词库（*.userdb）双向合并；个人配置文件单向备份到同步目录，不会自动合并到其他机器。").Style(mutedText)
+						ui.Text("个人词频自动双向合并，配置单向备份").Style(mutedText)
 					})
 
 					if !snap.Sync.Configured {
@@ -130,18 +130,20 @@ func backupView(st *State) {
 
 					modeLabel := "本地目录"
 					if mode == 1 {
-						modeLabel = "S3 (" + st.S3Bucket.Get() + ")"
+						modeLabel = "S3 · " + st.S3Bucket.Get()
 					} else if mode == 2 {
-						modeLabel = "WebDAV (" + st.WebDAVURL.Get() + ")"
+						modeLabel = "WebDAV · " + st.WebDAVURL.Get()
 					}
 					statRow("同步方式", modeLabel)
-					statRow("本地同步目录", rime.ShortPath(snap.Sync.SyncDir, snap.Paths.HomeDir))
+					if mode == 0 {
+						statRow("同步目录", rime.ShortPath(snap.Sync.SyncDir, snap.Paths.HomeDir))
+					}
 					if snap.Sync.HasSynced {
-						statRow("上次同步时间", snap.Sync.LastSyncTime.Format("2006-01-02 15:04:05"))
+						statRow("上次同步", snap.Sync.LastSyncTime.Format("2006-01-02 15:04"))
 					}
 
-					// Collapsible Advanced Settings (switch backend, edit dir/S3/WebDAV/installation_id)
-					ui.Collapsible("高级设置（修改同步方式 / 目录 / 设备标识）", st.SyncAdvancedOpen, func() {
+					// Collapsible settings
+					ui.Collapsible("修改同步设置", st.SyncAdvancedOpen, func() {
 						ui.Column().Style(s.Width(s.Fill), s.Padding(8, 0, 0, 0), s.Gap(10)).Children(func() {
 							ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween)).Children(func() {
 								ui.Text("同步方式").Style(s.FontSize(12), s.FontWeight(s.Medium))
@@ -205,7 +207,7 @@ func backupView(st *State) {
 			ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(10)).Children(func() {
 				ui.Column().Style(s.Gap(2), s.Grow(1), s.MinWidth(0)).Children(func() {
 					ui.Text("快照与回滚").Style(cardTitle)
-					ui.Text("配置快照含个人补丁、短语、状态、lua/opencc 及小未知文件（自动排除 cn_dicts/en_dicts 大词库与 >2MB 文件）；完整快照额外含 *.userdb。").Style(mutedText)
+					ui.Text("配置快照保存设置与短语，完整快照额外包含个人词频").Style(mutedText)
 				})
 
 				ui.Row().Style(s.Align(s.Center), s.Gap(8)).Children(func() {
@@ -220,7 +222,7 @@ func backupView(st *State) {
 
 			// Retention policy row
 			ui.Row().Style(subRowStyle).Children(func() {
-				ui.Text("保留策略（自动清理超出数量的最旧快照）").Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted))
+				ui.Text("自动清理旧快照").Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted))
 				ui.Row().Style(s.Align(s.Center), s.Gap(6)).Children(func() {
 					ui.Button("−").Style(compactBtn).Disabled(func() bool { return st.SnapshotKeepCount.Get() <= 3 }).OnClick(func() {
 						if v := st.SnapshotKeepCount.Peek(); v > 3 {
@@ -265,11 +267,8 @@ func backupView(st *State) {
 									}
 									ui.Text(sp.Reason).Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted))
 								})
-								detail := fmt.Sprintf("ID: %s · %d 个文件 · %s", sp.ID, sp.FileCount, doctor.FormatBytes(sp.TotalBytes))
-								if len(sp.Excluded) > 0 {
-									detail += fmt.Sprintf(" · 已排除 %d 项", len(sp.Excluded))
-								}
-								ui.Text(detail).Style(monoText, s.TextColor(s.Palette.TextMuted))
+								detail := fmt.Sprintf("%d 个文件 · %s", sp.FileCount, doctor.FormatBytes(sp.TotalBytes))
+								ui.Text(detail).Style(mutedText)
 							})
 
 							ui.Row().Style(s.Align(s.Center), s.Gap(6)).Children(func() {
