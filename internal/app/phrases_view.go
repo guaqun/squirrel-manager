@@ -40,18 +40,6 @@ func phrasesView(st *State) {
 				}).Style(s.FontSize(12), s.TextColor(warnFg), s.Grow(1))
 			})
 		})
-		// Semantics note (Section 3.4)
-		ui.Row().Style(
-			s.Width(s.Fill),
-			s.Padding(10, 14),
-			s.Radius(10),
-			s.Background(accentBg),
-			s.Align(s.Center),
-			s.Gap(10),
-		).Children(func() {
-			ui.Text("说明").Style(pillAccent)
-			ui.Text("这里是「置顶短语」，用于固定编码直达词条；日常打字自动学习的词频保存在用户词库（*.userdb）里，由同步功能保护，不在这里编辑。").Style(s.FontSize(12), s.TextColor(accentFg), s.Grow(1))
-		})
 
 		// Add / Edit form card
 		ui.Column().Style(cardStyle).Children(func() {

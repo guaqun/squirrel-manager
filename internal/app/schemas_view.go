@@ -6,7 +6,6 @@ import (
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 
-	"squirrel-manager/internal/catalog"
 	"squirrel-manager/internal/doctor"
 )
 
@@ -30,7 +29,7 @@ func schemasView(st *State) {
 								ui.Text("未安装").Style(pillWarn)
 							}
 						})
-						ui.Text("来源：" + catalog.RimeIceRepoURL + " · 更新走暂存目录对比复制，绝不清空配置目录，个人补丁/短语/用户词库全程受保护。").Style(mutedText)
+						ui.Text("安全更新，自动保留个人补丁、短语与用户词库").Style(mutedText)
 					})
 
 					ui.Row().Style(s.Align(s.Center), s.Gap(8)).Children(func() {

@@ -16,10 +16,10 @@ type shiftOption struct {
 }
 
 var shiftOptions = []shiftOption{
-	{Value: "commit_code", Label: "上屏编码并切英文 (commit_code)", Desc: "把正在打的字母直接上屏，并切换到英文模式"},
-	{Value: "commit_text", Label: "上屏候选词并切英文 (commit_text)", Desc: "把当前第一候选汉字上屏，再切换到英文模式"},
-	{Value: "inline_ascii", Label: "行内临时英文 (inline_ascii)", Desc: "在输入框内临时输入英文，回车上屏后回到中文"},
-	{Value: "noop", Label: "不切换 (noop)", Desc: "按该 Shift 键不切换中英文状态"},
+	{Value: "commit_code", Label: "上屏编码并切英文", Desc: "把正在打的字母直接上屏并切到英文"},
+	{Value: "commit_text", Label: "上屏候选词并切英文", Desc: "把当前第一候选汉字上屏并切到英文"},
+	{Value: "inline_ascii", Label: "行内临时英文", Desc: "在输入框内临时打英文，回车上屏后回到中文"},
+	{Value: "noop", Label: "不切换", Desc: "按该 Shift 键不切换中英文"},
 }
 
 func shiftOptionLabel(val string) string {
@@ -44,10 +44,7 @@ func inputView(st *State) {
 			// 1. Page size card
 			ui.Column().Style(cardStyle).Children(func() {
 				ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(12)).Children(func() {
-					ui.Column().Style(s.Gap(2), s.Grow(1), s.MinWidth(0)).Children(func() {
-						ui.Text("每页候选数").Style(cardTitle)
-						ui.Text("控制候选窗每页显示的候选词个数（3–10，写入 default.custom.yaml → menu/page_size）。").Style(mutedText)
-					})
+					ui.Text("每页候选数").Style(cardTitle)
 
 					ui.Row().Style(s.Align(s.Center), s.Gap(8)).Children(func() {
 						ui.Button("−").Style(compactBtn, s.MinWidth(32)).Disabled(cfg.PageSize <= 3).OnClick(func() {
@@ -63,27 +60,19 @@ func inputView(st *State) {
 
 			// 2. Shift_L / Shift_R card
 			ui.Column().Style(cardStyle).Children(func() {
-				ui.Column().Style(s.Gap(2)).Children(func() {
-					ui.Text("左 / 右 Shift 切中英文行为").Style(cardTitle)
-					ui.Text("分别配置单按左 Shift 或右 Shift 时的切换方式（写入 default.custom.yaml → ascii_composer/switch_key）。").Style(mutedText)
-				})
+				ui.Text("Shift 切中英文").Style(cardTitle)
 
-				shiftSelectorRow(st, c, "左 Shift (Shift_L)", "Shift_L", cfg.ShiftL)
-				shiftSelectorRow(st, c, "右 Shift (Shift_R)", "Shift_R", cfg.ShiftR)
+				shiftSelectorRow(st, c, "左 Shift", "Shift_L", cfg.ShiftL)
+				shiftSelectorRow(st, c, "右 Shift", "Shift_R", cfg.ShiftR)
 			})
 
 			// 3. Dynamic schema switches card
 			ui.Column().Style(cardStyle).Children(func() {
-				ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween)).Children(func() {
-					ui.Column().Style(s.Gap(2), s.Grow(1), s.MinWidth(0)).Children(func() {
-						title := "当前方案开关"
-						if cfg.SchemaName != "" {
-							title = fmt.Sprintf("当前方案开关（%s）", cfg.SchemaName)
-						}
-						ui.Text(title).Style(cardTitle)
-						ui.Text("动态解析当前方案 *.schema.yaml 的 switches 列表，写入 <方案>.custom.yaml → switches/@i/reset；保存前自动核对下标防错位。").Style(mutedText)
-					})
-				})
+				title := "方案开关"
+				if cfg.SchemaName != "" {
+					title = fmt.Sprintf("方案开关 · %s", cfg.SchemaName)
+				}
+				ui.Text(title).Style(cardTitle)
 
 				if len(cfg.Switches) == 0 {
 					ui.Text("未检测到当前方案的可配置开关。请先确认已安装并启用输入方案（如雾凇拼音）。").Style(mutedText)

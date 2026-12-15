@@ -32,6 +32,7 @@ func ensureMainWindow() *mygo.Window {
 
 	if sharedState == nil {
 		sharedState = app.NewState()
+		sharedState.SetAppIcon(appIcon)
 	}
 
 	opts := mygo.WindowOptions{

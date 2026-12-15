@@ -26,7 +26,8 @@ func View(st *State) func() {
 		ui.Shortcut(ui.Cmd, ui.Key3, func() { st.Page.Set(PageInput) })
 		ui.Shortcut(ui.Cmd, ui.Key4, func() { st.Page.Set(PagePhrases) })
 		ui.Shortcut(ui.Cmd, ui.Key5, func() { st.Page.Set(PageAppearance) })
-		ui.Shortcut(ui.Cmd, ui.Key6, func() { st.Page.Set(PageBackup) })
+		ui.Shortcut(ui.Cmd, ui.Key6, func() { st.Page.Set(PageAppRules) })
+		ui.Shortcut(ui.Cmd, ui.Key7, func() { st.Page.Set(PageBackup) })
 		ui.Shortcut(ui.Cmd, ui.KeyComma, func() { st.Page.Set(PageSettings) })
 		ui.Shortcut(ui.Cmd, ui.KeyR, func() { st.Refresh(c) })
 		ui.Shortcut(ui.Cmd, ui.KeyD, func() { st.RunDeploy(c) })
@@ -122,6 +123,8 @@ func View(st *State) func() {
 							phrasesView(st)
 						case PageAppearance:
 							appearanceView(st)
+						case PageAppRules:
+							appRulesView(st)
 						case PageBackup:
 							backupView(st)
 						case PageSettings:
@@ -207,18 +210,17 @@ func sidebarNavItem(st *State, pageID, iconText string, iconColor s.Color, title
 
 func sidebarPanel(st *State) {
 	ui.Column().Style(sidebarCol).Children(func() {
-		// Top brand header
-		ui.Column().Style(s.Width(s.Fill), s.Padding(16, 14, 12, 14), s.Gap(4)).Children(func() {
-			ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween)).Children(func() {
-				ui.Text(rime.AppName).Style(s.FontSize(16), s.FontWeight(s.Bold), s.TextColor(s.Palette.Text))
-				ui.Text("v" + rime.AppVersion).Style(pillMuted)
-			})
-			ui.Text(rime.AppNameEn).Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted))
+		// Top brand header: crisp app icon + name only (version stays in footer)
+		ui.Row().Style(s.Width(s.Fill), s.Padding(14, 14, 10, 14), s.Align(s.Center), s.Gap(10)).Children(func() {
+			if st.AppIconImg != nil {
+				icon := st.AppIconImg
+				ui.Image(func() ui.ImageSource { return icon }).Style(s.Width(28), s.Height(28), s.Radius(7))
+			}
+			ui.Text(rime.AppName).Style(s.FontSize(16), s.FontWeight(s.Bold), s.TextColor(s.Palette.Text))
 		})
 
-		// Middle navigation (6 main pages)
+		// Middle navigation
 		ui.ScrollView().Style(s.Width(s.Fill), s.Grow(1), s.Padding(4, 12), s.Gap(4)).Children(func() {
-			ui.Text("导航").Style(sectionHeading, s.Padding(4, 6, 4, 6))
 
 			sidebarNavItem(st, PageOverview, "✓", navGreen, "总览", "总览 / 健康检查 (⌘1)", func() {
 				ui.Show(func() bool {
@@ -251,9 +253,15 @@ func sidebarPanel(st *State) {
 				})
 			})
 
-			sidebarNavItem(st, PageAppearance, "颜", navAmber, "外观与按键", "外观与按键 (⌘5)", nil)
+			sidebarNavItem(st, PageAppearance, "颜", navAmber, "外观主题", "外观主题 (⌘5)", nil)
 
-			sidebarNavItem(st, PageBackup, "备", navIndigo, "备份与同步", "备份与同步 (⌘6)", nil)
+			sidebarNavItem(st, PageAppRules, "应", navBlue, "应用规则", "按应用默认中/英文 (⌘6)", func() {
+				ui.Show(func() bool { return len(st.AppearanceCfg.Get().AppRules) > 0 }, func() {
+					ui.Badge(func() string { return fmt.Sprint(len(st.AppearanceCfg.Get().AppRules)) })
+				})
+			})
+
+			sidebarNavItem(st, PageBackup, "备", navIndigo, "备份与同步", "备份与同步 (⌘7)", nil)
 		})
 
 		// Bottom fixed footer: Settings + Theme + Version
@@ -268,8 +276,7 @@ func sidebarPanel(st *State) {
 
 			ui.Segmented(st.ThemeMode, "自动", "浅色", "深色").FillEqually().Label("外观主题")
 
-			ui.Row().Style(s.Width(s.Fill), s.Padding(2, 4, 0, 4), s.Align(s.Center), s.Justify(s.SpaceBetween)).Children(func() {
-				ui.Text(rime.AppName).Style(s.FontSize(11), s.FontWeight(s.Semibold), s.TextColor(s.Palette.TextMuted))
+			ui.Row().Style(s.Width(s.Fill), s.Padding(2, 4, 0, 4), s.Align(s.Center), s.Justify(s.End)).Children(func() {
 				ui.Text("v" + rime.AppVersion).Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted))
 			})
 		})
@@ -291,13 +298,15 @@ func topStatusBar(st *State) {
 				case PagePhrases:
 					return "我的词"
 				case PageAppearance:
-					return "外观与按键"
+					return "外观主题"
+				case PageAppRules:
+					return "应用规则"
 				case PageBackup:
 					return "备份与同步"
 				case PageSettings:
 					return "设置"
 				default:
-					return "总览与健康检查"
+					return "总览"
 				}
 			}).Style(titleText)
 

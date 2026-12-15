@@ -3,73 +3,12 @@ package app
 import (
 	"fmt"
 	"strings"
-	"sync"
-	"unicode/utf8"
 
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 
 	"squirrel-manager/internal/rime"
 )
-
-type cachedAppIconUI struct {
-	name string
-	img  ui.ImageSource
-}
-
-var (
-	appIconUIMu    sync.RWMutex
-	appIconUICache = map[string]cachedAppIconUI{}
-)
-
-func resolveAppIconUI(bundleID, fallbackName string) (displayName string, img ui.ImageSource) {
-	appIconUIMu.RLock()
-	cached, ok := appIconUICache[bundleID]
-	appIconUIMu.RUnlock()
-
-	if !ok {
-		meta := rime.ResolveAppMeta(bundleID)
-		var decoded ui.ImageSource
-		if len(meta.IconPNG) > 0 {
-			if src, err := ui.DecodeImage(meta.IconPNG); err == nil {
-				decoded = src
-			}
-		}
-		cached = cachedAppIconUI{name: meta.Name, img: decoded}
-		appIconUIMu.Lock()
-		appIconUICache[bundleID] = cached
-		appIconUIMu.Unlock()
-	}
-
-	displayName = fallbackName
-	if cached.name != "" && (displayName == "" || displayName == bundleID) {
-		displayName = cached.name
-	}
-	if displayName == "" {
-		displayName = bundleID
-	}
-	return displayName, cached.img
-}
-
-func appMonogram(name, bundleID string) (string, s.Color) {
-	palette := []s.Color{navBlue, navGreen, navPurple, navCyan, navAmber, navIndigo, navSlate}
-	var h uint32
-	for i := 0; i < len(bundleID); i++ {
-		h = h*31 + uint32(bundleID[i])
-	}
-	col := palette[int(h)%len(palette)]
-
-	src := strings.TrimSpace(name)
-	if src == "" || src == bundleID {
-		parts := strings.Split(bundleID, ".")
-		src = parts[len(parts)-1]
-	}
-	r, _ := utf8.DecodeRuneInString(src)
-	if r == utf8.RuneError || r == 0 {
-		return "A", col
-	}
-	return strings.ToUpper(string(r)), col
-}
 
 func appearanceView(st *State) {
 	c := ui.Current()
@@ -78,16 +17,13 @@ func appearanceView(st *State) {
 		// 1. Live Approximate Candidate Bar Preview + Primary Actions Card
 		ui.Column().Style(cardStyle).Children(func() {
 			ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween)).Children(func() {
-				ui.Column().Style(s.Gap(2)).Children(func() {
-					ui.Row().Style(s.Align(s.Center), s.Gap(8)).Children(func() {
-						ui.Text("候选条实时预览").Style(cardTitle)
-						ui.Show(st.AppearanceDirty, func() {
-							ui.Text("有未应用草稿").Style(pillWarn)
-						})
+				ui.Row().Style(s.Align(s.Center), s.Gap(8)).Children(func() {
+					ui.Text("候选条预览").Style(cardTitle)
+					ui.Show(st.AppearanceDirty, func() {
+						ui.Text("未应用").Style(pillWarn)
 					})
-					ui.Text("预览为近似效果，实际渲染由鼠须管原生窗口负责；应用前自动备份配置，永不改写自有主题。").Style(mutedText)
 				})
-				ui.Switch(st.PreviewDark, "预览深色").OnChange(func() {
+				ui.Switch(st.PreviewDark, "深色").OnChange(func() {
 					st.SyncColorInputsFromDraft()
 				})
 			})
@@ -143,15 +79,15 @@ func appearanceView(st *State) {
 			})
 		})
 
-		// 2. Sub-section switcher
+		// 2. Sub-section switcher (3 focused theme tabs)
 		ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween)).Children(func() {
-			ui.Segmented(st.AppearanceTab, "主题画廊", "自定义配色", "排版细项", "按应用规则")
+			ui.Segmented(st.AppearanceTab, "主题画廊", "自定义配色", "排版细项")
 			ui.Dynamic(func() {
 				cfg := st.AppearanceCfg.Get()
 				if cfg.UsingManaged {
-					ui.Text("当前使用：鼠管家托管主题").Style(pillSuccess)
+					ui.Text("当前：托管主题").Style(pillSuccess)
 				} else if cfg.ColorScheme != "" {
-					ui.Text("当前使用自有主题：" + cfg.ColorScheme).Style(pillMuted)
+					ui.Text("当前：" + cfg.ColorScheme).Style(pillMuted)
 				}
 			})
 		})
@@ -159,14 +95,12 @@ func appearanceView(st *State) {
 		// 3. Active tab content
 		ui.Dynamic(func() {
 			switch st.AppearanceTab.Get() {
-			case 0:
-				renderThemeGalleryTab(st, c)
 			case 1:
 				renderCustomColorTab(st)
 			case 2:
 				renderLayoutTab(st)
 			default:
-				renderAppRulesTab(st, c)
+				renderThemeGalleryTab(st, c)
 			}
 		})
 	})
@@ -179,10 +113,7 @@ func renderThemeGalleryTab(st *State, c *ui.Context) {
 	previewDark := st.PreviewDark.Get()
 
 	ui.Column().Style(cardStyle).Children(func() {
-		ui.Column().Style(s.Gap(2)).Children(func() {
-			ui.Text(fmt.Sprintf("内置主题画廊（%d 套浅/深配对）", len(themes))).Style(cardTitle)
-			ui.Text("每套预设均含浅色与深色配对，支持一键应用或载入草稿继续微调配色与排版。").Style(mutedText)
-		})
+		ui.Text(fmt.Sprintf("内置主题（%d 套浅/深配对）", len(themes))).Style(cardTitle)
 
 		// Render 2 cards per row
 		ui.Column().Style(s.Width(s.Fill), s.Gap(10)).Children(func() {
@@ -205,13 +136,10 @@ func renderThemeGalleryTab(st *State, c *ui.Context) {
 		})
 	})
 
-	// Independent Light/Dark user-scheme switcher (preserves user-owned themes like band_cream)
+	// Independent Light/Dark user-scheme switcher (preserves user-owned themes)
 	if len(cfg.UserSchemes) > 0 {
 		ui.Column().Style(cardStyle).Children(func() {
-			ui.Column().Style(s.Gap(2)).Children(func() {
-				ui.Text("切回自有主题").Style(cardTitle)
-				ui.Text("仅修改 style/color_scheme 与 style/color_scheme_dark 指向，绝不删除任何主题块。").Style(mutedText)
-			})
+			ui.Text("切回自有主题").Style(cardTitle)
 
 			lightMenu := func(m *ui.Menu) {
 				for _, u := range cfg.UserSchemes {
@@ -235,7 +163,7 @@ func renderThemeGalleryTab(st *State, c *ui.Context) {
 			}
 
 			ui.Row().Style(subRowStyle).Children(func() {
-				ui.Text("浅色自有主题 (style/color_scheme)").Style(s.FontSize(13), s.FontWeight(s.Medium))
+				ui.Text("浅色主题").Style(s.FontSize(13), s.FontWeight(s.Medium))
 				curLight := cfg.ColorScheme
 				if curLight == "" {
 					curLight = "选择浅色主题"
@@ -243,7 +171,7 @@ func renderThemeGalleryTab(st *State, c *ui.Context) {
 				ui.Button(curLight + " ▾").Style(compactBtn).PopoverMenuButton(lightMenu)
 			})
 			ui.Row().Style(subRowStyle).Children(func() {
-				ui.Text("深色自有主题 (style/color_scheme_dark)").Style(s.FontSize(13), s.FontWeight(s.Medium))
+				ui.Text("深色主题").Style(s.FontSize(13), s.FontWeight(s.Medium))
 				curDark := cfg.ColorSchemeDark
 				if curDark == "" {
 					curDark = "选择深色主题"
@@ -359,25 +287,17 @@ func colorDot(fillHex, borderHex string) {
 
 func renderCustomColorTab(st *State) {
 	isDark := st.PreviewDark.Get()
-	modeName := "浅色配色 (squirrel_manager_light)"
+	modeName := "浅色配色"
 	if isDark {
-		modeName = "深色配色 (squirrel_manager_dark)"
+		modeName = "深色配色"
 	}
 
 	ui.Column().Style(cardStyle).Children(func() {
-		ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween)).Children(func() {
-			ui.Column().Style(s.Gap(2)).Children(func() {
-				ui.Text("自定义配色编辑器 · " + modeName).Style(cardTitle)
-				ui.Text("输入标准 #RRGGBB 十六进制色值或点右侧快选色点，实时更新上方预览；保存时自动转换为鼠须管 BGR 顺序。").Style(mutedText)
-			})
-		})
+		ui.Text("自定义配色 · " + modeName).Style(cardTitle)
 
 		// Background opacity control (50%..100%)
 		ui.Row().Style(subRowStyle).Children(func() {
-			ui.Column().Style(s.Gap(2)).Children(func() {
-				ui.Text("背景不透明度 (alpha)").Style(s.FontSize(13), s.FontWeight(s.Medium))
-				ui.Text("与「毛玻璃 translucency」搭配使用可获得更柔和的半透明候选窗。").Style(mutedText)
-			})
+			ui.Text("背景不透明度").Style(s.FontSize(13), s.FontWeight(s.Medium))
 			ui.Row().Style(s.Align(s.Center), s.Gap(6)).Children(func() {
 				alpha := st.ColorBackAlpha.Get()
 				for _, preset := range []int{85, 92, 96, 100} {
@@ -461,21 +381,15 @@ func colorEditRow(st *State, label, field string, sig *ui.Signal[string], swatch
 func renderLayoutTab(st *State) {
 	ui.Column().Style(cardStyle).Children(func() {
 		ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween)).Children(func() {
-			ui.Column().Style(s.Gap(2)).Children(func() {
-				ui.Text("字体、圆角与排版细项").Style(cardTitle)
-				ui.Text("所有数值写入托管主题块内部，应用前可随时恢复默认。").Style(mutedText)
-			})
-			ui.Button("恢复默认排版").Style(compactBtn).OnClick(func() {
+			ui.Text("字体与排版").Style(cardTitle)
+			ui.Button("恢复默认").Style(compactBtn).OnClick(func() {
 				st.ResetLayoutAdjustmentsToDefault()
 			})
 		})
 
 		// Font face picker
 		ui.Row().Style(subRowStyle).Children(func() {
-			ui.Column().Style(s.Gap(2)).Children(func() {
-				ui.Text("候选字体 (font_face)").Style(s.FontSize(13), s.FontWeight(s.Medium))
-				ui.Text("留空跟随系统默认字体，也可从系统常用字体中快速选择。").Style(mutedText)
-			})
+			ui.Text("候选字体").Style(s.FontSize(13), s.FontWeight(s.Medium))
 			ui.Row().Style(s.Align(s.Center), s.Gap(8)).Children(func() {
 				fontMenu := func(m *ui.Menu) {
 					for _, ff := range rime.SystemFontChoices() {
@@ -506,29 +420,29 @@ func renderLayoutTab(st *State) {
 			})
 		})
 
-		stepperRow(st, "候选字号 (font_point)", st.DraftFontPoint, 12, 24, "pt")
-		stepperRow(st, "编号字号 (label_font_point)", st.DraftLabelFontPoint, 10, 22, "pt")
-		stepperRow(st, "注释字号 (comment_font_point)", st.DraftCommentFontPoint, 10, 22, "pt")
-		stepperRow(st, "窗口圆角 (corner_radius)", st.DraftCornerRadius, 0, 16, "px")
-		stepperRow(st, "选中项圆角 (hilited_corner_radius)", st.DraftHilitedCornerRadius, 0, 16, "px")
-		stepperRow(st, "边框高度 (border_height)", st.DraftBorderHeight, -4, 16, "px")
-		stepperRow(st, "边框宽度 (border_width)", st.DraftBorderWidth, -4, 16, "px")
-		stepperRow(st, "候选间距 (spacing)", st.DraftSpacing, 0, 20, "px")
-		stepperRow(st, "行间距 (line_spacing)", st.DraftLineSpacing, 0, 20, "px")
-		stepperRow(st, "窗口阴影 (shadow_size)", st.DraftShadowSize, 0, 12, "px")
+		stepperRow(st, "候选字号", st.DraftFontPoint, 12, 24, "pt")
+		stepperRow(st, "编号字号", st.DraftLabelFontPoint, 10, 22, "pt")
+		stepperRow(st, "注释字号", st.DraftCommentFontPoint, 10, 22, "pt")
+		stepperRow(st, "窗口圆角", st.DraftCornerRadius, 0, 16, "px")
+		stepperRow(st, "选中项圆角", st.DraftHilitedCornerRadius, 0, 16, "px")
+		stepperRow(st, "边框高度", st.DraftBorderHeight, -4, 16, "px")
+		stepperRow(st, "边框宽度", st.DraftBorderWidth, -4, 16, "px")
+		stepperRow(st, "候选间距", st.DraftSpacing, 0, 20, "px")
+		stepperRow(st, "行间距", st.DraftLineSpacing, 0, 20, "px")
+		stepperRow(st, "窗口阴影", st.DraftShadowSize, 0, 12, "px")
 
 		// Candidate layout
 		ui.Row().Style(subRowStyle).Children(func() {
-			ui.Text("候选排列方向 (candidate_list_layout)").Style(s.FontSize(13), s.FontWeight(s.Medium))
+			ui.Text("排列方向").Style(s.FontSize(13), s.FontWeight(s.Medium))
 			ui.Row().Style(s.Align(s.Center), s.Gap(8)).Children(func() {
-				ui.Button("横排 (linear)").Style(
+				ui.Button("横排").Style(
 					compactBtn,
 					s.When(func() bool { return st.DraftLayout.Get() != "stacked" }, s.Of(s.Background(s.Palette.Accent), s.TextColor(s.Palette.AccentText))),
 				).OnClick(func() {
 					st.DraftLayout.Set("linear")
 					st.AppearanceDirty.Set(true)
 				})
-				ui.Button("竖排 (stacked)").Style(
+				ui.Button("竖排").Style(
 					compactBtn,
 					s.When(func() bool { return st.DraftLayout.Get() == "stacked" }, s.Of(s.Background(s.Palette.Accent), s.TextColor(s.Palette.AccentText))),
 				).OnClick(func() {
@@ -540,10 +454,7 @@ func renderLayoutTab(st *State) {
 
 		// Inline preedit toggle
 		ui.Row().Style(subRowStyle).Children(func() {
-			ui.Column().Style(s.Gap(2)).Children(func() {
-				ui.Text("行内拼音预览 (inline_preedit)").Style(s.FontSize(13), s.FontWeight(s.Medium))
-				ui.Text("开启后拼音直接显示在光标处，候选窗更紧凑。").Style(mutedText)
-			})
+			ui.Text("行内拼音预览").Style(s.FontSize(13), s.FontWeight(s.Medium))
 			ui.Switch(st.DraftInlinePreedit, "").OnChange(func() {
 				st.AppearanceDirty.Set(true)
 			})
@@ -551,81 +462,9 @@ func renderLayoutTab(st *State) {
 
 		// Translucency toggle
 		ui.Row().Style(subRowStyle).Children(func() {
-			ui.Column().Style(s.Gap(2)).Children(func() {
-				ui.Text("毛玻璃半透明 (translucency)").Style(s.FontSize(13), s.FontWeight(s.Medium))
-				ui.Text("开启 macOS 原生背景模糊，建议将背景不透明度调至 85%–96%。").Style(mutedText)
-			})
+			ui.Text("毛玻璃半透明").Style(s.FontSize(13), s.FontWeight(s.Medium))
 			ui.Switch(st.DraftTranslucency, "").OnChange(func() {
 				st.AppearanceDirty.Set(true)
-			})
-		})
-	})
-}
-
-func renderAppRulesTab(st *State, c *ui.Context) {
-	ui.Column().Style(cardStyle).Children(func() {
-		ui.Column().Style(s.Gap(2)).Children(func() {
-			ui.Text("按应用默认中 / 英文").Style(cardTitle)
-			ui.Text("写入 squirrel.custom.yaml → app_options/<bundle_id>/ascii_mode。切到对应应用时自动切换中英文。").Style(mutedText)
-		})
-
-		// Add custom Bundle ID or pick .app
-		ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(8)).Children(func() {
-			ui.TextInput(st.NewAppBundleID).
-				Placeholder("输入 Bundle ID，例如 com.apple.Terminal").
-				Label("Bundle ID").
-				Style(s.Grow(1))
-
-			ui.Button("选择 .app…").Style(compactBtn).OnClick(func() {
-				st.PickAppForRule(c)
-			})
-
-			ui.Segmented(st.NewAppMode, "默认英文", "默认中文").Label("默认模式")
-
-			ui.PrimaryButton("添加规则").Style(compactBtn).OnClick(func() {
-				bid := strings.TrimSpace(st.NewAppBundleID.Peek())
-				if bid == "" {
-					c.Toast("请输入或选择一个应用的 Bundle ID")
-					return
-				}
-				mode := rime.AppModeEnglish
-				if st.NewAppMode.Peek() == 1 {
-					mode = rime.AppModeChinese
-				}
-				st.SaveAppRule(c, bid, mode, false)
-				st.NewAppBundleID.Set("")
-			})
-		})
-
-		// Quick preset apps row
-		ui.Text("常用应用快捷配置").Style(sectionHeading)
-		ui.Dynamic(func() {
-			cfg := st.AppearanceCfg.Get()
-			ruleByID := map[string]rime.AppOptionMode{}
-			for _, r := range cfg.AppRules {
-				ruleByID[r.BundleID] = r.Mode
-			}
-
-			ui.Column().Style(s.Width(s.Fill), s.Gap(6)).Children(func() {
-				for _, pa := range rime.PresetApps() {
-					preset := pa
-					curMode, has := ruleByID[preset.BundleID]
-					if !has {
-						curMode = rime.AppModeFollow
-					}
-					renderAppRuleRow(st, c, preset.Name, preset.BundleID, curMode)
-				}
-
-				presetSet := map[string]struct{}{}
-				for _, pa := range rime.PresetApps() {
-					presetSet[pa.BundleID] = struct{}{}
-				}
-				for _, r := range cfg.AppRules {
-					if _, ok := presetSet[r.BundleID]; ok {
-						continue
-					}
-					renderAppRuleRow(st, c, r.AppName, r.BundleID, r.Mode)
-				}
 			})
 		})
 	})
@@ -737,55 +576,6 @@ func stepperRow(st *State, label string, sig *ui.Signal[int], minV, maxV int, un
 					}
 				})
 			})
-		})
-	})
-}
-
-func renderAppRuleRow(st *State, c *ui.Context, name, bundleID string, curMode rime.AppOptionMode) {
-	displayName, iconImg := resolveAppIconUI(bundleID, name)
-
-	ui.Row().Style(subRowStyle).Children(func() {
-		ui.Row().Style(s.Align(s.Center), s.Gap(10), s.Grow(1)).Children(func() {
-			if iconImg != nil {
-				src := iconImg
-				ui.Image(func() ui.ImageSource { return src }).Style(s.Width(32), s.Height(32), s.Radius(7))
-			} else {
-				ch, bg := appMonogram(displayName, bundleID)
-				ui.Row().Style(
-					s.Width(32),
-					s.Height(32),
-					s.Radius(7),
-					s.Align(s.Center),
-					s.Justify(s.Center),
-					s.Background(bg),
-				).Children(func() {
-					ui.Text(ch).Style(s.FontSize(14), s.FontWeight(s.Semibold), s.TextColor(s.Hex("#FFFFFF")))
-				})
-			}
-
-			ui.Column().Style(s.Gap(2), s.Grow(1)).Children(func() {
-				ui.Text(displayName).Style(s.FontSize(13), s.FontWeight(s.Medium))
-				if displayName != bundleID {
-					ui.Text(bundleID).Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted))
-				}
-			})
-		})
-		ui.Row().Style(s.Align(s.Center), s.Gap(6)).Children(func() {
-			modeBtn := func(title string, mode rime.AppOptionMode) {
-				active := curMode == mode
-				ui.Button(title).Style(
-					compactBtn,
-					s.When(func() bool { return active }, s.Of(s.Background(s.Palette.Accent), s.TextColor(s.Palette.AccentText))),
-				).OnClick(func() {
-					if curMode == mode {
-						return
-					}
-					st.SaveAppRule(c, bundleID, mode, false)
-				})
-			}
-			modeBtn("默认英文", rime.AppModeEnglish)
-			modeBtn("默认中文", rime.AppModeChinese)
-			modeBtn("跟随全局", rime.AppModeFollow)
 		})
 	})
 }

@@ -29,6 +29,7 @@ const (
 	PageInput      = "input"
 	PagePhrases    = "phrases"
 	PageAppearance = "appearance"
+	PageAppRules   = "app_rules"
 	PageBackup     = "backup"
 	PageSettings   = "settings"
 )
@@ -46,8 +47,9 @@ type LogEntry struct {
 
 // State holds all reactive UI state for Squirrel Manager.
 type State struct {
-	Win   *mygo.Window
-	Paths rime.Paths
+	Win        *mygo.Window
+	Paths      rime.Paths
+	AppIconImg ui.ImageSource
 
 	// Navigation & appearance
 	Page      *ui.Signal[string]
@@ -340,6 +342,15 @@ func NewState() *State {
 
 func (st *State) AttachWindow(win *mygo.Window) {
 	st.Win = win
+}
+
+func (st *State) SetAppIcon(pngBytes []byte) {
+	if len(pngBytes) == 0 {
+		return
+	}
+	if src, err := ui.DecodeImage(pngBytes); err == nil {
+		st.AppIconImg = src
+	}
 }
 
 func (st *State) ApplyTheme(c *ui.Context, mode int) {
