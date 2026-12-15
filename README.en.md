@@ -11,7 +11,13 @@ A native macOS desktop app built with [MyGo](https://github.com/egoist/mygo) (`m
 
 ## Download & install (macOS arm64)
 
-Download the latest `squirrel-manager-*-arm64.dmg` from
+Install with Homebrew (recommended):
+
+```bash
+brew install --cask guaqun/tap/squirrel-manager
+```
+
+Or download the latest `squirrel-manager-*-arm64.dmg` from
 [Releases](https://github.com/guaqun/squirrel-manager/releases) and drag
 `鼠管家.app` into Applications.
 
@@ -38,6 +44,8 @@ No prebuilt Windows / Linux packages yet, and those platforms are not verified o
 ![My phrases](docs/screenshots/phrases.png)
 
 ![Appearance & keys](docs/screenshots/appearance.png)
+
+![App rules](docs/screenshots/apprules.png)
 
 ![Backup & sync](docs/screenshots/backup.png)
 

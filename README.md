@@ -11,7 +11,13 @@
 
 ## 下载安装（macOS arm64）
 
-到 [Releases](https://github.com/guaqun/squirrel-manager/releases) 下载最新版
+Homebrew 安装（推荐）：
+
+```bash
+brew install --cask guaqun/tap/squirrel-manager
+```
+
+或到 [Releases](https://github.com/guaqun/squirrel-manager/releases) 下载最新版
 `squirrel-manager-*-arm64.dmg`，打开后把 `鼠管家.app` 拖入「应用程序」。
 
 本应用未做 Apple 签名公证，从浏览器下载会带隔离标记，首次打开可能提示
@@ -36,6 +42,8 @@ Windows / Linux 暂未提供预编译包，尚未实机测试，请自行从源�
 ![我的词](docs/screenshots/phrases.png)
 
 ![外观与按键](docs/screenshots/appearance.png)
+
+![应用规则](docs/screenshots/apprules.png)
 
 ![备份与同步](docs/screenshots/backup.png)
 
