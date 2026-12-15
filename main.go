@@ -1,14 +1,19 @@
 package main
 
 import (
+	"context"
 	_ "embed"
+	"fmt"
 	"log"
+	"os"
+	"time"
 
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
 
 	"squirrel-manager/internal/app"
 	"squirrel-manager/internal/rime"
+	"squirrel-manager/internal/syncbackend"
 )
 
 //go:embed resources/icon.png
@@ -53,6 +58,20 @@ func ensureMainWindow() *mygo.Window {
 }
 
 func main() {
+	// Headless CLI mode for macOS launchd scheduled sync (zero GUI, zero resident RAM).
+	for _, arg := range os.Args[1:] {
+		if arg == "--sync-now" {
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+			defer cancel()
+			if err := syncbackend.RunHeadlessSync(ctx, rime.DefaultPaths()); err != nil {
+				fmt.Fprintf(os.Stderr, "[%s] auto-sync failed: %v\n", time.Now().Format(time.RFC3339), err)
+				os.Exit(1)
+			}
+			fmt.Printf("[%s] auto-sync succeeded\n", time.Now().Format(time.RFC3339))
+			return
+		}
+	}
+
 	mygo.App.SetName(rime.AppName)
 	if !mygo.App.RequestSingleInstanceLock() {
 		return

@@ -276,3 +276,40 @@ func TestWebDAVBidirectionalMultiDeviceSync(t *testing.T) {
 		t.Errorf("failed sync should not corrupt local staging dir")
 	}
 }
+
+func TestScheduleConfigAndPlistGeneration(t *testing.T) {
+	tmp := t.TempDir()
+	def := LoadScheduleConfig(tmp)
+	if def.Enabled || def.Mode != ScheduleDaily || def.Hour != 21 || def.Minute != 30 {
+		t.Fatalf("unexpected default schedule: %+v", def)
+	}
+
+	daily := ScheduleConfig{Enabled: true, Mode: ScheduleDaily, Hour: 21, Minute: 30}
+	if err := SaveScheduleConfig(tmp, daily); err != nil {
+		t.Fatalf("SaveScheduleConfig: %v", err)
+	}
+	loaded := LoadScheduleConfig(tmp)
+	if !loaded.Enabled || loaded.Hour != 21 || loaded.Minute != 30 {
+		t.Fatalf("loaded = %+v", loaded)
+	}
+
+	plistDaily := BuildLaunchAgentPlist("/Applications/鼠管家.app/Contents/MacOS/鼠管家", tmp, daily)
+	for _, want := range []string{
+		LaunchAgentLabel,
+		"<string>--sync-now</string>",
+		"<key>StartCalendarInterval</key>",
+		"<integer>21</integer>",
+		"<integer>30</integer>",
+		"<false/>",
+	} {
+		if !strings.Contains(plistDaily, want) {
+			t.Errorf("daily plist missing %q:\n%s", want, plistDaily)
+		}
+	}
+
+	interval := ScheduleConfig{Enabled: true, Mode: ScheduleInterval, IntervalHours: 4}
+	plistInt := BuildLaunchAgentPlist("/Applications/鼠管家.app/Contents/MacOS/鼠管家", tmp, interval)
+	if !strings.Contains(plistInt, "<key>StartInterval</key>") || !strings.Contains(plistInt, "<integer>14400</integer>") {
+		t.Errorf("interval plist missing StartInterval 14400:\n%s", plistInt)
+	}
+}

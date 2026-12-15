@@ -199,6 +199,14 @@ type State struct {
 	ConfirmRestoreSyncDev *ui.Signal[bool]
 	PendingRestoreSyncDev *ui.Signal[rime.SyncDeviceBackup]
 
+	// Scheduled auto-sync (macOS launchd, zero resident RAM)
+	ScheduleEnabled  *ui.Signal[bool]
+	ScheduleMode     *ui.Signal[int] // 0=daily, 1=interval
+	ScheduleHour     *ui.Signal[int]
+	ScheduleMinute   *ui.Signal[int]
+	ScheduleInterval *ui.Signal[int]
+	AutoSyncStatus   *ui.Signal[syncbackend.AutoSyncStatus]
+
 	// Network proxy settings (for brew / git)
 	ProxyMode           *ui.Signal[int] // 0=system, 1=manual, 2=direct
 	ProxyManualURL      *ui.Signal[string]
@@ -238,6 +246,13 @@ func NewState() *State {
 	case runner.ProxyModeDirect:
 		proxyModeIdx = 2
 	}
+
+	schedCfg := syncbackend.LoadScheduleConfig(paths.AppDir)
+	schedModeIdx := 0
+	if schedCfg.Mode == syncbackend.ScheduleInterval {
+		schedModeIdx = 1
+	}
+	autoSyncSt := syncbackend.LoadAutoSyncStatus(paths.AppDir)
 
 	return &State{
 		Paths:                  paths,
@@ -348,6 +363,12 @@ func NewState() *State {
 		OtherSyncDevices:       ui.NewSignalFunc([]rime.SyncDeviceBackup(nil), nil),
 		ConfirmRestoreSyncDev:  ui.NewSignal(false),
 		PendingRestoreSyncDev:  ui.NewSignalFunc(rime.SyncDeviceBackup{}, nil),
+		ScheduleEnabled:        ui.NewSignal(schedCfg.Enabled),
+		ScheduleMode:           ui.NewSignal(schedModeIdx),
+		ScheduleHour:           ui.NewSignal(schedCfg.Hour),
+		ScheduleMinute:         ui.NewSignal(schedCfg.Minute),
+		ScheduleInterval:       ui.NewSignal(schedCfg.IntervalHours),
+		AutoSyncStatus:         ui.NewSignalFunc(autoSyncSt, nil),
 		ProxyMode:              ui.NewSignal(proxyModeIdx),
 		ProxyManualURL:         ui.NewSignal(netCfg.ManualURL),
 		DetectedSystemProxy:    ui.NewSignal("检测中…"),
@@ -557,6 +578,7 @@ func (st *State) Refresh(c *ui.Context) {
 				st.SyncIDInput.Set(id)
 			}
 			st.OtherSyncDevices.Set(otherDevices)
+			st.AutoSyncStatus.Set(syncbackend.LoadAutoSyncStatus(paths.AppDir))
 			st.SquirrelLogTail.Set(sqLog)
 			st.SquirrelLogPath.Set(sqLogPath)
 			st.SquirrelLogModTime.Set(sqLogMod)
@@ -2527,4 +2549,31 @@ func (st *State) SaveProxySettings(c *ui.Context) {
 	}
 	st.appendLog("网络代理设置", label, false)
 	c.Toast("已保存网络代理：" + label)
+}
+
+func (st *State) SaveScheduleSettings(c *ui.Context) {
+	mode := syncbackend.ScheduleDaily
+	if st.ScheduleMode.Peek() == 1 {
+		mode = syncbackend.ScheduleInterval
+	}
+	cfg := syncbackend.ScheduleConfig{
+		Enabled:       st.ScheduleEnabled.Peek(),
+		Mode:          mode,
+		Hour:          st.ScheduleHour.Peek(),
+		Minute:        st.ScheduleMinute.Peek(),
+		IntervalHours: st.ScheduleInterval.Peek(),
+	}.Normalize()
+
+	if err := syncbackend.ApplyLaunchAgent(st.Paths, cfg); err != nil {
+		st.appendLog("定时同步设置", err.Error(), true)
+		c.Toast("设置定时同步失败：" + err.Error())
+		return
+	}
+	desc := cfg.Describe()
+	st.appendLog("定时同步设置", desc+"（系统 launchd 调度，无需常驻内存）", false)
+	if cfg.Enabled {
+		c.Toast("已开启" + desc + "（关闭鼠管家也会按时执行）")
+	} else {
+		c.Toast("已关闭定时自动同步")
+	}
 }

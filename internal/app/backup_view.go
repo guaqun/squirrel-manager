@@ -142,6 +142,9 @@ func backupView(st *State) {
 						statRow("上次同步", snap.Sync.LastSyncTime.Format("2006-01-02 15:04"))
 					}
 
+					// Scheduled auto-sync (macOS launchd, zero resident RAM)
+					renderScheduledSyncRow(st, c)
+
 					// Collapsible settings
 					ui.Collapsible("修改同步设置", st.SyncAdvancedOpen, func() {
 						ui.Column().Style(s.Width(s.Fill), s.Padding(8, 0, 0, 0), s.Gap(10)).Children(func() {
@@ -509,4 +512,83 @@ func backupDialogs(st *State) {
 			},
 		},
 	)
+}
+
+func renderScheduledSyncRow(st *State, c *ui.Context) {
+	ui.Column().Style(
+		s.Width(s.Fill),
+		s.Padding(10, 12),
+		s.Radius(10),
+		s.Background(cardSubtleBg),
+		s.Gap(8),
+	).Children(func() {
+		ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween)).Children(func() {
+			ui.Row().Style(s.Align(s.Center), s.Gap(8)).Children(func() {
+				ui.Text("定时自动同步").Style(s.FontSize(13), s.FontWeight(s.Medium))
+				ui.Text("系统调度 · 不常驻内存").Tooltip("由 macOS launchd 按时后台唤醒执行，关闭鼠管家也会自动同步，平时 0 内存占用").Style(pillMuted)
+			})
+			ui.Switch(st.ScheduleEnabled, "").OnChange(func() {
+				st.SaveScheduleSettings(c)
+			})
+		})
+
+		ui.Show(st.ScheduleEnabled, func() {
+			ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(8), s.Wrap(true)).Children(func() {
+				ui.Segmented(st.ScheduleMode, "每天定时", "按间隔")
+
+				ui.Dynamic(func() {
+					if st.ScheduleMode.Get() == 1 {
+						cur := st.ScheduleInterval.Get()
+						ui.Row().Style(s.Align(s.Center), s.Gap(6)).Children(func() {
+							for _, h := range []int{1, 2, 4, 6, 12} {
+								hrs := h
+								ui.Button(fmt.Sprintf("%d 小时", hrs)).Style(
+									compactBtn,
+									s.When(func() bool { return cur == hrs }, s.Of(s.Background(s.Palette.Accent), s.TextColor(s.Palette.AccentText))),
+								).OnClick(func() {
+									st.ScheduleInterval.Set(hrs)
+									st.SaveScheduleSettings(c)
+								})
+							}
+						})
+					} else {
+						hr := st.ScheduleHour.Get()
+						mn := st.ScheduleMinute.Get()
+						ui.Row().Style(s.Align(s.Center), s.Gap(6)).Children(func() {
+							ui.Button("−").Style(compactBtn).OnClick(func() {
+								st.ScheduleHour.Set((hr + 23) % 24)
+							})
+							ui.Text(fmt.Sprintf("%02d 时", hr)).Style(monoText)
+							ui.Button("+").Style(compactBtn).OnClick(func() {
+								st.ScheduleHour.Set((hr + 1) % 24)
+							})
+							ui.Button("−").Style(compactBtn).OnClick(func() {
+								st.ScheduleMinute.Set((mn + 55) % 60)
+							})
+							ui.Text(fmt.Sprintf("%02d 分", mn)).Style(monoText)
+							ui.Button("+").Style(compactBtn).OnClick(func() {
+								st.ScheduleMinute.Set((mn + 5) % 60)
+							})
+							ui.PrimaryButton("应用").Style(compactBtn).OnClick(func() {
+								st.SaveScheduleSettings(c)
+							})
+						})
+					}
+				})
+			})
+
+			ui.Dynamic(func() {
+				autoSt := st.AutoSyncStatus.Get()
+				if autoSt.LastRunAt.IsZero() {
+					return
+				}
+				prefix := "上次定时同步：" + autoSt.LastRunAt.Format("2006-01-02 15:04") + " · "
+				if autoSt.Success {
+					ui.Text(prefix + autoSt.Message).Style(s.FontSize(11), s.TextColor(successFg))
+				} else {
+					ui.Text(prefix + autoSt.Message).Style(s.FontSize(11), s.TextColor(dangerFg))
+				}
+			})
+		})
+	})
 }
