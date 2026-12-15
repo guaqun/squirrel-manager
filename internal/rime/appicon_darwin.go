@@ -13,6 +13,13 @@ import (
 	"github.com/ebitengine/purego/objc"
 )
 
+type nsPoint struct{ X, Y float64 }
+type nsSize struct{ Width, Height float64 }
+type nsRect struct {
+	Origin nsPoint
+	Size   nsSize
+}
+
 // ResolvedAppMeta holds macOS-resolved display name, bundle path, and PNG icon bytes for a Bundle ID.
 type ResolvedAppMeta struct {
 	BundleID string
@@ -56,10 +63,20 @@ func resolveAppMetaDarwin(bundleID string) ResolvedAppMeta {
 	_, _ = purego.Dlopen("/System/Library/Frameworks/AppKit.framework/AppKit", purego.RTLD_LAZY|purego.RTLD_GLOBAL)
 
 	_ = runOnMainWithTimeout(2*time.Second, func() {
+		poolCls := objc.GetClass("NSAutoreleasePool")
+		var pool objc.ID
+		if poolCls != 0 {
+			pool = objc.ID(poolCls).Send(objc.RegisterName("new"))
+		}
+		if pool != 0 {
+			defer pool.Send(objc.RegisterName("drain"))
+		}
+
 		wsCls := objc.GetClass("NSWorkspace")
 		fmCls := objc.GetClass("NSFileManager")
 		bmpCls := objc.GetClass("NSBitmapImageRep")
-		if wsCls == 0 || bmpCls == 0 {
+		gcCls := objc.GetClass("NSGraphicsContext")
+		if wsCls == 0 || bmpCls == 0 || gcCls == 0 {
 			return
 		}
 		ws := objc.ID(wsCls).Send(objc.RegisterName("sharedWorkspace"))
@@ -103,63 +120,60 @@ func resolveAppMetaDarwin(bundleID string) ResolvedAppMeta {
 			res.Name = strings.TrimSuffix(filepath.Base(appPath), ".app")
 		}
 
-		// App icon via NSWorkspace.iconForFile: -> TIFFRepresentation -> NSBitmapImageRep -> PNG
+		// Draw NSWorkspace icon directly into a 64x64 RGBA NSBitmapImageRep (16 KB) instead of
+		// calling TIFFRepresentation (which rasterizes huge 1024x1024/2048x2048 bitmaps).
 		nsImg := ws.Send(objc.RegisterName("iconForFile:"), pathObj)
 		if nsImg == 0 {
 			return
 		}
-		tiffData := nsImg.Send(objc.RegisterName("TIFFRepresentation"))
-		if tiffData == 0 {
-			return
-		}
 
-		// Pick the sharpest representation around 64..256 px (crisp on Retina without huge memory)
-		repsArr := objc.ID(bmpCls).Send(objc.RegisterName("imageRepsWithData:"), tiffData)
-		var bestRep objc.ID
-		if repsArr != 0 {
-			cnt := cfArrayGetCount(uintptr(repsArr))
-			bestScore := -1
-			for i := 0; i < cnt; i++ {
-				rep := objc.ID(cfArrayGetValueAt(uintptr(repsArr), i))
-				if rep == 0 {
-					continue
-				}
-				w := int(rep.Send(objc.RegisterName("pixelsWide")))
-				score := 0
-				switch {
-				case w == 128:
-					score = 100
-				case w == 64:
-					score = 95
-				case w == 256:
-					score = 85
-				case w > 64 && w < 256:
-					score = 80
-				case w > 256:
-					score = 60
-				case w > 0:
-					score = w
-				}
-				if score > bestScore {
-					bestScore = score
-					bestRep = rep
-				}
-			}
-		}
-		if bestRep == 0 {
-			bestRep = objc.ID(bmpCls).Send(objc.RegisterName("imageRepWithData:"), tiffData)
-		}
-		if bestRep == 0 {
+		const iconPx = 64
+		cfColorSpace := goStringToCF("NSCalibratedRGBColorSpace")
+		if cfColorSpace == 0 {
 			return
 		}
+		defer cfReleaseFn(cfColorSpace)
+
+		rep := objc.ID(bmpCls).Send(objc.RegisterName("alloc"))
+		if rep == 0 {
+			return
+		}
+		rep = rep.Send(
+			objc.RegisterName("initWithBitmapDataPlanes:pixelsWide:pixelsHigh:bitsPerSample:samplesPerPixel:hasAlpha:isPlanar:colorSpaceName:bytesPerRow:bitsPerPixel:"),
+			uintptr(0),
+			uintptr(iconPx),
+			uintptr(iconPx),
+			uintptr(8),
+			uintptr(4),
+			true,
+			false,
+			objc.ID(cfColorSpace),
+			uintptr(iconPx*4),
+			uintptr(32),
+		)
+		if rep == 0 {
+			return
+		}
+		defer rep.Send(objc.RegisterName("release"))
+
+		ctx := objc.ID(gcCls).Send(objc.RegisterName("graphicsContextWithBitmapImageRep:"), rep)
+		if ctx == 0 {
+			return
+		}
+		objc.ID(gcCls).Send(objc.RegisterName("saveGraphicsState"))
+		objc.ID(gcCls).Send(objc.RegisterName("setCurrentContext:"), ctx)
+		dstRect := nsRect{Origin: nsPoint{0, 0}, Size: nsSize{iconPx, iconPx}}
+		// NSCompositingOperationSourceOver = 2
+		nsImg.Send(objc.RegisterName("drawInRect:fromRect:operation:fraction:"), dstRect, nsRect{}, uintptr(2), float64(1.0))
+		objc.ID(gcCls).Send(objc.RegisterName("restoreGraphicsState"))
 
 		// NSBitmapImageFileTypePNG = 4
-		pngData := bestRep.Send(objc.RegisterName("representationUsingType:properties:"), uintptr(4), objc.ID(0))
+		pngData := rep.Send(objc.RegisterName("representationUsingType:properties:"), uintptr(4), objc.ID(0))
 		if pngData == 0 {
 			return
 		}
 		length := int(pngData.Send(objc.RegisterName("length")))
-		if length <= 0 || length > 2*1024*1024 {
+		if length <= 0 || length > 512*1024 {
 			return
 		}
 		bytesPtr := uintptr(pngData.Send(objc.RegisterName("bytes")))

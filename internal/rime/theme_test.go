@@ -290,4 +290,10 @@ func TestResolveAppMetaSafe(t *testing.T) {
 	if missing.BundleID != "com.example.nonexistent.app.id" || len(missing.IconPNG) != 0 {
 		t.Errorf("unexpected meta for missing app: %+v", missing)
 	}
+	// On macOS, Terminal should resolve cleanly with a compact 64x64 PNG (<64KB)
+	term := ResolveAppMeta("com.apple.Terminal")
+	t.Logf("Terminal: appPath=%q name=%q iconBytes=%d", term.AppPath, term.Name, len(term.IconPNG))
+	if term.AppPath != "" && (len(term.IconPNG) == 0 || len(term.IconPNG) > 64*1024) {
+		t.Errorf("unexpected Terminal IconPNG size: %d bytes", len(term.IconPNG))
+	}
 }
