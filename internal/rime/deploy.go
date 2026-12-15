@@ -93,6 +93,12 @@ func Deploy(ctx context.Context, paths Paths, opts DeployOptions, onLine func(st
 	beforeLastBuild := readUserLastBuildTime(userYAMLPath)
 	beforeLogs := snapshotLogOffsets(paths.LogDir)
 
+	curSrcAtStart := CurrentInputSourceID()
+	sqRunning := IsSquirrelRunning()
+	if opts.ReloadFunc == nil {
+		logLine(fmt.Sprintf("部署前状态：当前输入源=%s · 鼠须管进程存活=%v · 待部署=%v", curSrcAtStart, sqRunning, opts.WasPending))
+	}
+
 	squirrelBin := filepath.Join(paths.SquirrelApp, "Contents", "MacOS", "Squirrel")
 	if opts.ReloadFunc != nil {
 		logLine("执行重新部署命令（测试钩子）")
@@ -160,15 +166,15 @@ func Deploy(ctx context.Context, paths Paths, opts DeployOptions, onLine func(st
 		postImmediateSquirrelReloadNotification()
 	}
 
-	logLine("已发送重新部署通知，正在验证 build/ 编译产物与鼠须管日志…")
+	notifySentAt := time.Now()
+	logLine("已发送重新部署通知（含 CFNotificationCenter deliverImmediately=true），正在验证 build/ 编译产物与鼠须管日志…")
 	reportProgress("已发送部署通知")
 
-	curSrcAtStart := CurrentInputSourceID()
 	isOnSquirrel := curSrcAtStart == "" || strings.Contains(strings.ToLower(curSrcAtStart), "squirrel")
 	deadline := time.Now().Add(pollTimeout)
 	// When user is on a non-Squirrel input source (e.g. ABC) and Squirrel never starts compiling
 	// (no log growth within 5s), surface the 1-click "切到鼠须管并部署" guidance within 5s instead of waiting 30s.
-	inactiveWakeDeadline := start.Add(5 * time.Second)
+	inactiveWakeDeadline := notifySentAt.Add(5 * time.Second)
 	ticker := time.NewTicker(pollInterval)
 	defer ticker.Stop()
 
@@ -189,10 +195,11 @@ func Deploy(ctx context.Context, paths Paths, opts DeployOptions, onLine func(st
 		// Detect if Squirrel INFO log has grown (means Squirrel received notification and is actively compiling)
 		if !sawLogGrowth && logsGrew(paths.LogDir, beforeLogs) {
 			sawLogGrowth = true
+			logLine(fmt.Sprintf("鼠须管已收到通知并开始编译（通知→日志增长 +%.2fs）", time.Since(notifySentAt).Seconds()))
 		}
 		if sawLogGrowth {
 			reportProgress("鼠须管正在编译")
-		} else if time.Since(start) > 1500*time.Millisecond {
+		} else if time.Since(notifySentAt) > 1500*time.Millisecond {
 			reportProgress("等待验证编译产物")
 		} else {
 			reportProgress("已发送部署通知")
@@ -212,17 +219,20 @@ func Deploy(ctx context.Context, paths Paths, opts DeployOptions, onLine func(st
 					Elapsed: time.Since(start),
 				}
 			}
+			notifyDelta := time.Since(notifySentAt).Seconds()
+			totalElapsed := time.Since(start)
+			logLine(fmt.Sprintf("检测到 build/ 产物变化（通知→产物变化 +%.2fs，总耗时 %.2fs）", notifyDelta, totalElapsed.Seconds()))
 			msg := "重新部署成功，配置已编译生效"
-			detail := fmt.Sprintf("检测到 build/ 编译产物已更新（耗时 %.1f 秒）", time.Since(start).Seconds())
+			detail := fmt.Sprintf("检测到 build/ 编译产物已更新（通知→产物 +%.2f 秒，总耗时 %.1f 秒）", notifyDelta, totalElapsed.Seconds())
 			if !buildSnapshotChanged(beforeBuild, afterBuild) && lastBuildAdvanced {
 				msg = "已确认部署状态"
-				detail = fmt.Sprintf("鼠须管已完成增量检查并更新 last_build_time（耗时 %.1f 秒）", time.Since(start).Seconds())
+				detail = fmt.Sprintf("鼠须管已完成增量检查并更新 last_build_time（通知→完成 +%.2f 秒，总耗时 %.1f 秒）", notifyDelta, totalElapsed.Seconds())
 			}
 			return DeployResult{
 				Outcome: DeploySuccess,
 				Message: msg,
 				Detail:  detail,
-				Elapsed: time.Since(start),
+				Elapsed: totalElapsed,
 			}
 		}
 

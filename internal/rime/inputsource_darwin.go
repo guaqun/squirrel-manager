@@ -44,10 +44,15 @@ var (
 	dispatchAsyncF  func(queue uintptr, ctx uintptr, work uintptr)
 	dispatchMainQ   uintptr
 	mainDispatchMu  sync.Mutex
-	mainDispatchFn  func()
-	mainDispatchCh  chan struct{}
+	mainDispatchSeq uintptr
+	mainDispatchMap = map[uintptr]*mainDispatchTask{}
 	mainDispatchCB  uintptr
 )
+
+type mainDispatchTask struct {
+	fn func()
+	ch chan struct{}
+}
 
 const kCFStrEncUTF8 uint32 = 0x08000100
 
@@ -125,14 +130,16 @@ func initDarwinFrameworks() error {
 			return
 		}
 
-		mainDispatchCB = purego.NewCallback(func(_ uintptr) uintptr {
-			fn := mainDispatchFn
-			ch := mainDispatchCh
-			if fn != nil {
-				fn()
-			}
-			if ch != nil {
-				close(ch)
+		mainDispatchCB = purego.NewCallback(func(ctx uintptr) uintptr {
+			mainDispatchMu.Lock()
+			task := mainDispatchMap[ctx]
+			delete(mainDispatchMap, ctx)
+			mainDispatchMu.Unlock()
+			if task != nil {
+				if task.fn != nil {
+					task.fn()
+				}
+				close(task.ch)
 			}
 			return 0
 		})
@@ -148,18 +155,22 @@ func runOnMainWithTimeout(timeout time.Duration, fn func()) bool {
 		fn()
 		return true
 	}
-	mainDispatchMu.Lock()
-	defer mainDispatchMu.Unlock()
-
 	ch := make(chan struct{})
-	mainDispatchFn = fn
-	mainDispatchCh = ch
-	dispatchAsyncF(dispatchMainQ, 0, mainDispatchCB)
+	mainDispatchMu.Lock()
+	mainDispatchSeq++
+	id := mainDispatchSeq
+	mainDispatchMap[id] = &mainDispatchTask{fn: fn, ch: ch}
+	mainDispatchMu.Unlock()
+
+	dispatchAsyncF(dispatchMainQ, id, mainDispatchCB)
 
 	select {
 	case <-ch:
 		return true
 	case <-time.After(timeout):
+		mainDispatchMu.Lock()
+		delete(mainDispatchMap, id)
+		mainDispatchMu.Unlock()
 		return false
 	}
 }
@@ -365,7 +376,10 @@ func BeginNoAppNapActivity(reason string) func() {
 	if token == 0 {
 		return func() {}
 	}
+	// Retain the returned activity token across background goroutine lifetime until endActivity:.
+	token.Send(objc.RegisterName("retain"))
 	return func() {
 		procInfo.Send(objc.RegisterName("endActivity:"), token)
+		token.Send(objc.RegisterName("release"))
 	}
 }
