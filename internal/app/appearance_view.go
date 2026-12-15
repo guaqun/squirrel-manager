@@ -3,12 +3,73 @@ package app
 import (
 	"fmt"
 	"strings"
+	"sync"
+	"unicode/utf8"
 
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 
 	"squirrel-manager/internal/rime"
 )
+
+type cachedAppIconUI struct {
+	name string
+	img  ui.ImageSource
+}
+
+var (
+	appIconUIMu    sync.RWMutex
+	appIconUICache = map[string]cachedAppIconUI{}
+)
+
+func resolveAppIconUI(bundleID, fallbackName string) (displayName string, img ui.ImageSource) {
+	appIconUIMu.RLock()
+	cached, ok := appIconUICache[bundleID]
+	appIconUIMu.RUnlock()
+
+	if !ok {
+		meta := rime.ResolveAppMeta(bundleID)
+		var decoded ui.ImageSource
+		if len(meta.IconPNG) > 0 {
+			if src, err := ui.DecodeImage(meta.IconPNG); err == nil {
+				decoded = src
+			}
+		}
+		cached = cachedAppIconUI{name: meta.Name, img: decoded}
+		appIconUIMu.Lock()
+		appIconUICache[bundleID] = cached
+		appIconUIMu.Unlock()
+	}
+
+	displayName = fallbackName
+	if cached.name != "" && (displayName == "" || displayName == bundleID) {
+		displayName = cached.name
+	}
+	if displayName == "" {
+		displayName = bundleID
+	}
+	return displayName, cached.img
+}
+
+func appMonogram(name, bundleID string) (string, s.Color) {
+	palette := []s.Color{navBlue, navGreen, navPurple, navCyan, navAmber, navIndigo, navSlate}
+	var h uint32
+	for i := 0; i < len(bundleID); i++ {
+		h = h*31 + uint32(bundleID[i])
+	}
+	col := palette[int(h)%len(palette)]
+
+	src := strings.TrimSpace(name)
+	if src == "" || src == bundleID {
+		parts := strings.Split(bundleID, ".")
+		src = parts[len(parts)-1]
+	}
+	r, _ := utf8.DecodeRuneInString(src)
+	if r == utf8.RuneError || r == 0 {
+		return "A", col
+	}
+	return strings.ToUpper(string(r)), col
+}
 
 func appearanceView(st *State) {
 	c := ui.Current()
@@ -681,12 +742,33 @@ func stepperRow(st *State, label string, sig *ui.Signal[int], minV, maxV int, un
 }
 
 func renderAppRuleRow(st *State, c *ui.Context, name, bundleID string, curMode rime.AppOptionMode) {
+	displayName, iconImg := resolveAppIconUI(bundleID, name)
+
 	ui.Row().Style(subRowStyle).Children(func() {
-		ui.Column().Style(s.Gap(2), s.Grow(1)).Children(func() {
-			ui.Text(name).Style(s.FontSize(13), s.FontWeight(s.Medium))
-			if name != bundleID {
-				ui.Text(bundleID).Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted))
+		ui.Row().Style(s.Align(s.Center), s.Gap(10), s.Grow(1)).Children(func() {
+			if iconImg != nil {
+				src := iconImg
+				ui.Image(func() ui.ImageSource { return src }).Style(s.Width(32), s.Height(32), s.Radius(7))
+			} else {
+				ch, bg := appMonogram(displayName, bundleID)
+				ui.Row().Style(
+					s.Width(32),
+					s.Height(32),
+					s.Radius(7),
+					s.Align(s.Center),
+					s.Justify(s.Center),
+					s.Background(bg),
+				).Children(func() {
+					ui.Text(ch).Style(s.FontSize(14), s.FontWeight(s.Semibold), s.TextColor(s.Hex("#FFFFFF")))
+				})
 			}
+
+			ui.Column().Style(s.Gap(2), s.Grow(1)).Children(func() {
+				ui.Text(displayName).Style(s.FontSize(13), s.FontWeight(s.Medium))
+				if displayName != bundleID {
+					ui.Text(bundleID).Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted))
+				}
+			})
 		})
 		ui.Row().Style(s.Align(s.Center), s.Gap(6)).Children(func() {
 			modeBtn := func(title string, mode rime.AppOptionMode) {

@@ -279,3 +279,15 @@ func TestGeneratePalettesFromImage(t *testing.T) {
 		t.Errorf("expected distinct light and dark backgrounds, both were %q", light.BackColor)
 	}
 }
+
+func TestResolveAppMetaSafe(t *testing.T) {
+	// Should never panic for unknown or empty bundle IDs
+	empty := ResolveAppMeta("")
+	if empty.BundleID != "" {
+		t.Errorf("expected empty meta for empty bundle ID")
+	}
+	missing := ResolveAppMeta("com.example.nonexistent.app.id")
+	if missing.BundleID != "com.example.nonexistent.app.id" || len(missing.IconPNG) != 0 {
+		t.Errorf("unexpected meta for missing app: %+v", missing)
+	}
+}
