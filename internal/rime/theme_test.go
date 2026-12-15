@@ -1,6 +1,8 @@
 package rime
 
 import (
+	"image"
+	"image/color"
 	"os"
 	"path/filepath"
 	"strings"
@@ -167,5 +169,113 @@ func TestSaveAppRule(t *testing.T) {
 	cfg2, _ := ReadAppearanceSettings(tmp)
 	if len(cfg2.AppRules) != 1 || cfg2.AppRules[0].BundleID != "com.tencent.xinWeChat" {
 		t.Errorf("AppRules after delete = %+v, want only WeChat", cfg2.AppRules)
+	}
+}
+
+func TestBuiltinThemesGalleryValid(t *testing.T) {
+	themes := BuiltinThemes()
+	if len(themes) < 8 {
+		t.Fatalf("expected at least 8 built-in themes, got %d", len(themes))
+	}
+	seen := map[string]bool{}
+	adj := DefaultThemeAdjustments()
+	for _, bt := range themes {
+		if bt.ID == "" || bt.Name == "" {
+			t.Errorf("theme missing ID or Name: %+v", bt)
+		}
+		if seen[bt.ID] {
+			t.Errorf("duplicate theme ID: %s", bt.ID)
+		}
+		seen[bt.ID] = true
+		if _, err := BuildManagedThemeNode(bt.Light, adj); err != nil {
+			t.Errorf("BuildManagedThemeNode(%s light) failed: %v", bt.ID, err)
+		}
+		if _, err := BuildManagedThemeNode(bt.Dark, adj); err != nil {
+			t.Errorf("BuildManagedThemeNode(%s dark) failed: %v", bt.ID, err)
+		}
+	}
+}
+
+func TestSplitAndJoinColorAlpha(t *testing.T) {
+	rgb, pct := SplitColorAlpha("#F7FFF9EF")
+	if rgb != "#FFF9EF" || pct != 97 {
+		t.Errorf("SplitColorAlpha(#F7FFF9EF) = (%q, %d), want (#FFF9EF, 97)", rgb, pct)
+	}
+	joined, err := JoinColorAlpha("#FFF9EF", 100)
+	if err != nil || joined != "#FFF9EF" {
+		t.Errorf("JoinColorAlpha(100) = (%q, %v), want #FFF9EF", joined, err)
+	}
+	joined80, err := JoinColorAlpha("#FFF9EF", 80)
+	if err != nil || !strings.HasPrefix(joined80, "#CC") || len(joined80) != 9 {
+		t.Errorf("JoinColorAlpha(80) = (%q, %v), want #CCFFF9EF", joined80, err)
+	}
+}
+
+func TestThemeExportImportRoundTripAndValidation(t *testing.T) {
+	srcTheme := FindBuiltinTheme(BaseThemeNordFrost)
+	adj := DefaultThemeAdjustments()
+	adj.FontFace = "PingFang SC"
+	adj.FontPoint = 19
+	adj.BorderHeight = 4
+	adj.BorderWidth = 6
+	adj.Spacing = 8
+	adj.LineSpacing = 5
+	adj.ShadowSize = 4
+	adj.Translucency = true
+	adj.CandidateListLayout = "stacked"
+
+	raw, err := ExportManagedThemeYAML(srcTheme.Light, srcTheme.Dark, adj)
+	if err != nil {
+		t.Fatalf("ExportManagedThemeYAML failed: %v", err)
+	}
+	gotLight, gotDark, gotAdj, err := ParseImportedThemeYAML(raw)
+	if err != nil {
+		t.Fatalf("ParseImportedThemeYAML failed: %v", err)
+	}
+	if gotLight.HilitedCandidateBack != srcTheme.Light.HilitedCandidateBack {
+		t.Errorf("light accent = %q, want %q", gotLight.HilitedCandidateBack, srcTheme.Light.HilitedCandidateBack)
+	}
+	if gotDark.BackColor != srcTheme.Dark.BackColor {
+		t.Errorf("dark back = %q, want %q", gotDark.BackColor, srcTheme.Dark.BackColor)
+	}
+	if gotAdj.FontFace != "PingFang SC" || gotAdj.FontPoint != 19 || gotAdj.BorderWidth != 6 || gotAdj.Spacing != 8 || !gotAdj.Translucency {
+		t.Errorf("imported adjustments mismatch: %+v", gotAdj)
+	}
+
+	// Reject malformed / invalid files
+	badCases := [][]byte{
+		[]byte(""),
+		[]byte("not: [valid yaml"),
+		[]byte("other_scheme:\n  back_color: 0xFFFFFF\n"),
+		[]byte("squirrel_manager_light:\n  back_color: not_a_color\n"),
+	}
+	for i, bad := range badCases {
+		if _, _, _, err := ParseImportedThemeYAML(bad); err == nil {
+			t.Errorf("case %d: expected ParseImportedThemeYAML to reject invalid input", i)
+		}
+	}
+}
+
+func TestGeneratePalettesFromImage(t *testing.T) {
+	// Create a synthetic 64x64 vibrant teal/emerald image
+	img := image.NewRGBA(image.Rect(0, 0, 64, 64))
+	for y := 0; y < 64; y++ {
+		for x := 0; x < 64; x++ {
+			img.Set(x, y, color.RGBA{R: 28, G: 158, B: 120, A: 255})
+		}
+	}
+	light, dark, accent := GeneratePalettesFromImage(img)
+	if !strings.HasPrefix(accent, "#") || len(accent) != 7 {
+		t.Fatalf("unexpected accent hex: %q", accent)
+	}
+	adj := DefaultThemeAdjustments()
+	if _, err := BuildManagedThemeNode(light, adj); err != nil {
+		t.Errorf("wallpaper light palette failed YAML build: %v", err)
+	}
+	if _, err := BuildManagedThemeNode(dark, adj); err != nil {
+		t.Errorf("wallpaper dark palette failed YAML build: %v", err)
+	}
+	if light.BackColor == dark.BackColor {
+		t.Errorf("expected distinct light and dark backgrounds, both were %q", light.BackColor)
 	}
 }

@@ -108,18 +108,39 @@ type State struct {
 	BatchBuf            *editor.Buffer
 	BatchEditorState    *editor.State
 
-	// Appearance & Per-App Rules page (M1)
-	AppearanceCfg       *ui.Signal[rime.AppearanceSettings]
-	AppearanceDirty     *ui.Signal[bool]
-	PreviewDark         *ui.Signal[bool]
-	DraftBaseTheme      *ui.Signal[string]
-	DraftFontPoint      *ui.Signal[int]
-	DraftLabelFontPoint *ui.Signal[int]
-	DraftCornerRadius   *ui.Signal[int]
-	DraftLayout         *ui.Signal[string]
-	DraftInlinePreedit  *ui.Signal[bool]
-	NewAppBundleID      *ui.Signal[string]
-	NewAppMode          *ui.Signal[int]
+	// Appearance & Per-App Rules page (M1 + v0.1.1 Theme Personalization)
+	AppearanceCfg            *ui.Signal[rime.AppearanceSettings]
+	AppearanceDirty          *ui.Signal[bool]
+	AppearanceTab            *ui.Signal[int] // 0=主题画廊, 1=自定义配色, 2=排版细项, 3=按应用规则
+	PreviewDark              *ui.Signal[bool]
+	DraftBaseTheme           *ui.Signal[string]
+	DraftLightPalette        *ui.Signal[rime.ThemePalette]
+	DraftDarkPalette         *ui.Signal[rime.ThemePalette]
+	DraftFontFace            *ui.Signal[string]
+	DraftFontPoint           *ui.Signal[int]
+	DraftLabelFontPoint      *ui.Signal[int]
+	DraftCommentFontPoint    *ui.Signal[int]
+	DraftCornerRadius        *ui.Signal[int]
+	DraftHilitedCornerRadius *ui.Signal[int]
+	DraftBorderHeight        *ui.Signal[int]
+	DraftBorderWidth         *ui.Signal[int]
+	DraftSpacing             *ui.Signal[int]
+	DraftLineSpacing         *ui.Signal[int]
+	DraftShadowSize          *ui.Signal[int]
+	DraftTranslucency        *ui.Signal[bool]
+	DraftLayout              *ui.Signal[string]
+	DraftInlinePreedit       *ui.Signal[bool]
+	ColorBackInput           *ui.Signal[string]
+	ColorBackAlpha           *ui.Signal[int] // 50..100
+	ColorBorderInput         *ui.Signal[string]
+	ColorCandTextInput       *ui.Signal[string]
+	ColorHiliteBackInput     *ui.Signal[string]
+	ColorHiliteTextInput     *ui.Signal[string]
+	ColorLabelInput          *ui.Signal[string]
+	ColorCommentInput        *ui.Signal[string]
+	WallpaperExtracting      *ui.Signal[bool]
+	NewAppBundleID           *ui.Signal[string]
+	NewAppMode               *ui.Signal[int]
 
 	// M2: Rime-ice updater & schema management
 	RimeIceCheck      *ui.Signal[catalog.UpdateCheckResult]
@@ -195,6 +216,8 @@ func NewState() *State {
 		Buffer: batchBuf,
 	}
 	defAdj := rime.DefaultThemeAdjustments()
+	defTheme := rime.FindBuiltinTheme(rime.BaseThemeCreamOrange)
+	backRGB, backAlpha := rime.SplitColorAlpha(defTheme.Light.BackColor)
 
 	return &State{
 		Paths:                  paths,
@@ -229,17 +252,38 @@ func NewState() *State {
 		BatchImportOpen:        ui.NewSignal(false),
 		BatchBuf:               batchBuf,
 		BatchEditorState:       batchEd,
-		AppearanceCfg:          ui.NewSignalFunc(rime.AppearanceSettings{BaseThemeID: rime.BaseThemeCreamOrange, Adjustments: defAdj}, nil),
-		AppearanceDirty:        ui.NewSignal(false),
-		PreviewDark:            ui.NewSignal(false),
-		DraftBaseTheme:         ui.NewSignal(rime.BaseThemeCreamOrange),
-		DraftFontPoint:         ui.NewSignal(defAdj.FontPoint),
-		DraftLabelFontPoint:    ui.NewSignal(defAdj.LabelFontPoint),
-		DraftCornerRadius:      ui.NewSignal(defAdj.CornerRadius),
-		DraftLayout:            ui.NewSignal(defAdj.CandidateListLayout),
-		DraftInlinePreedit:     ui.NewSignal(defAdj.InlinePreedit),
-		NewAppBundleID:         ui.NewSignal(""),
-		NewAppMode:             ui.NewSignal(0),
+		AppearanceCfg:            ui.NewSignalFunc(rime.AppearanceSettings{BaseThemeID: rime.BaseThemeCreamOrange, LightPalette: defTheme.Light, DarkPalette: defTheme.Dark, Adjustments: defAdj}, nil),
+		AppearanceDirty:          ui.NewSignal(false),
+		AppearanceTab:            ui.NewSignal(0),
+		PreviewDark:              ui.NewSignal(false),
+		DraftBaseTheme:           ui.NewSignal(rime.BaseThemeCreamOrange),
+		DraftLightPalette:        ui.NewSignalFunc(defTheme.Light, nil),
+		DraftDarkPalette:         ui.NewSignalFunc(defTheme.Dark, nil),
+		DraftFontFace:            ui.NewSignal(defAdj.FontFace),
+		DraftFontPoint:           ui.NewSignal(defAdj.FontPoint),
+		DraftLabelFontPoint:      ui.NewSignal(defAdj.LabelFontPoint),
+		DraftCommentFontPoint:    ui.NewSignal(defAdj.CommentFontPoint),
+		DraftCornerRadius:        ui.NewSignal(defAdj.CornerRadius),
+		DraftHilitedCornerRadius: ui.NewSignal(defAdj.HilitedCornerRadius),
+		DraftBorderHeight:        ui.NewSignal(defAdj.BorderHeight),
+		DraftBorderWidth:         ui.NewSignal(defAdj.BorderWidth),
+		DraftSpacing:             ui.NewSignal(defAdj.Spacing),
+		DraftLineSpacing:         ui.NewSignal(defAdj.LineSpacing),
+		DraftShadowSize:          ui.NewSignal(defAdj.ShadowSize),
+		DraftTranslucency:        ui.NewSignal(defAdj.Translucency),
+		DraftLayout:              ui.NewSignal(defAdj.CandidateListLayout),
+		DraftInlinePreedit:       ui.NewSignal(defAdj.InlinePreedit),
+		ColorBackInput:           ui.NewSignal(backRGB),
+		ColorBackAlpha:           ui.NewSignal(backAlpha),
+		ColorBorderInput:         ui.NewSignal(rime.PreviewHex(defTheme.Light.BorderColor)),
+		ColorCandTextInput:       ui.NewSignal(rime.PreviewHex(defTheme.Light.CandidateTextColor)),
+		ColorHiliteBackInput:     ui.NewSignal(rime.PreviewHex(defTheme.Light.HilitedCandidateBack)),
+		ColorHiliteTextInput:     ui.NewSignal(rime.PreviewHex(defTheme.Light.HilitedCandidateText)),
+		ColorLabelInput:          ui.NewSignal(rime.PreviewHex(defTheme.Light.LabelColor)),
+		ColorCommentInput:        ui.NewSignal(rime.PreviewHex(defTheme.Light.CommentTextColor)),
+		WallpaperExtracting:      ui.NewSignal(false),
+		NewAppBundleID:           ui.NewSignal(""),
+		NewAppMode:               ui.NewSignal(0),
 		RimeIceCheck:           ui.NewSignalFunc(catalog.UpdateCheckResult{}, nil),
 		RimeIceChecking:        ui.NewSignal(false),
 		PendingUpdatePlan:      ui.NewSignalFunc[*catalog.UpdatePlan](nil, nil),
@@ -494,12 +538,164 @@ func (st *State) Refresh(c *ui.Context) {
 
 func (st *State) applyAppearanceToDraft(cfg rime.AppearanceSettings) {
 	st.DraftBaseTheme.Set(cfg.BaseThemeID)
+	st.DraftLightPalette.Set(cfg.LightPalette)
+	st.DraftDarkPalette.Set(cfg.DarkPalette)
+	st.DraftFontFace.Set(cfg.Adjustments.FontFace)
 	st.DraftFontPoint.Set(cfg.Adjustments.FontPoint)
 	st.DraftLabelFontPoint.Set(cfg.Adjustments.LabelFontPoint)
+	st.DraftCommentFontPoint.Set(cfg.Adjustments.CommentFontPoint)
 	st.DraftCornerRadius.Set(cfg.Adjustments.CornerRadius)
+	st.DraftHilitedCornerRadius.Set(cfg.Adjustments.HilitedCornerRadius)
+	st.DraftBorderHeight.Set(cfg.Adjustments.BorderHeight)
+	st.DraftBorderWidth.Set(cfg.Adjustments.BorderWidth)
+	st.DraftSpacing.Set(cfg.Adjustments.Spacing)
+	st.DraftLineSpacing.Set(cfg.Adjustments.LineSpacing)
+	st.DraftShadowSize.Set(cfg.Adjustments.ShadowSize)
+	st.DraftTranslucency.Set(cfg.Adjustments.Translucency)
 	st.DraftLayout.Set(cfg.Adjustments.CandidateListLayout)
 	st.DraftInlinePreedit.Set(cfg.Adjustments.InlinePreedit)
+	st.SyncColorInputsFromDraft()
 	st.AppearanceDirty.Set(false)
+}
+
+func (st *State) activeDraftPalette() rime.ThemePalette {
+	if st.PreviewDark.Peek() {
+		return st.DraftDarkPalette.Peek()
+	}
+	return st.DraftLightPalette.Peek()
+}
+
+func (st *State) SyncColorInputsFromDraft() {
+	p := st.activeDraftPalette()
+	backRGB, backAlpha := rime.SplitColorAlpha(p.BackColor)
+	st.ColorBackInput.Set(backRGB)
+	st.ColorBackAlpha.Set(backAlpha)
+	st.ColorBorderInput.Set(rime.PreviewHex(p.BorderColor))
+	st.ColorCandTextInput.Set(rime.PreviewHex(p.CandidateTextColor))
+	st.ColorHiliteBackInput.Set(rime.PreviewHex(p.HilitedCandidateBack))
+	st.ColorHiliteTextInput.Set(rime.PreviewHex(p.HilitedCandidateText))
+	st.ColorLabelInput.Set(rime.PreviewHex(p.LabelColor))
+	st.ColorCommentInput.Set(rime.PreviewHex(p.CommentTextColor))
+}
+
+func (st *State) UpdateActivePaletteColor(field, hexVal string) {
+	norm, err := rime.NormalizeHexColor(hexVal)
+	if err != nil {
+		return
+	}
+	isDark := st.PreviewDark.Peek()
+	p := st.DraftLightPalette.Peek()
+	if isDark {
+		p = st.DraftDarkPalette.Peek()
+	}
+	switch field {
+	case "back":
+		if joined, err := rime.JoinColorAlpha(norm, st.ColorBackAlpha.Peek()); err == nil {
+			p.BackColor = joined
+			p.HilitedBackColor = joined
+		}
+	case "border":
+		p.BorderColor = norm
+	case "candidate_text":
+		p.CandidateTextColor = norm
+		p.HilitedTextColor = norm
+	case "hilited_back":
+		p.HilitedCandidateBack = norm
+	case "hilited_text":
+		p.HilitedCandidateText = norm
+	case "label":
+		p.LabelColor = norm
+	case "comment":
+		p.CommentTextColor = norm
+		p.TextColor = norm
+	}
+	if !strings.Contains(p.Name, "自定义") {
+		if isDark {
+			p.Name = "鼠管家自定义 Dark"
+		} else {
+			p.Name = "鼠管家自定义 Light"
+		}
+	}
+	if isDark {
+		st.DraftDarkPalette.Set(p)
+	} else {
+		st.DraftLightPalette.Set(p)
+	}
+	st.DraftBaseTheme.Set("custom")
+	st.AppearanceDirty.Set(true)
+}
+
+func (st *State) UpdateBackAlpha(alphaPct int) {
+	if alphaPct < 50 {
+		alphaPct = 50
+	}
+	if alphaPct > 100 {
+		alphaPct = 100
+	}
+	st.ColorBackAlpha.Set(alphaPct)
+	isDark := st.PreviewDark.Peek()
+	p := st.DraftLightPalette.Peek()
+	if isDark {
+		p = st.DraftDarkPalette.Peek()
+	}
+	backRGB, _ := rime.SplitColorAlpha(p.BackColor)
+	if joined, err := rime.JoinColorAlpha(backRGB, alphaPct); err == nil {
+		p.BackColor = joined
+		p.HilitedBackColor = joined
+	}
+	if isDark {
+		st.DraftDarkPalette.Set(p)
+	} else {
+		st.DraftLightPalette.Set(p)
+	}
+	st.AppearanceDirty.Set(true)
+}
+
+func (st *State) SelectPresetTheme(id string) {
+	t := rime.FindBuiltinTheme(id)
+	st.DraftBaseTheme.Set(t.ID)
+	st.DraftLightPalette.Set(t.Light)
+	st.DraftDarkPalette.Set(t.Dark)
+	st.SyncColorInputsFromDraft()
+	st.AppearanceDirty.Set(true)
+}
+
+func (st *State) ResetLayoutAdjustmentsToDefault() {
+	def := rime.DefaultThemeAdjustments()
+	st.DraftFontFace.Set(def.FontFace)
+	st.DraftFontPoint.Set(def.FontPoint)
+	st.DraftLabelFontPoint.Set(def.LabelFontPoint)
+	st.DraftCommentFontPoint.Set(def.CommentFontPoint)
+	st.DraftCornerRadius.Set(def.CornerRadius)
+	st.DraftHilitedCornerRadius.Set(def.HilitedCornerRadius)
+	st.DraftBorderHeight.Set(def.BorderHeight)
+	st.DraftBorderWidth.Set(def.BorderWidth)
+	st.DraftSpacing.Set(def.Spacing)
+	st.DraftLineSpacing.Set(def.LineSpacing)
+	st.DraftShadowSize.Set(def.ShadowSize)
+	st.DraftTranslucency.Set(def.Translucency)
+	st.DraftLayout.Set(def.CandidateListLayout)
+	st.DraftInlinePreedit.Set(def.InlinePreedit)
+	st.AppearanceDirty.Set(true)
+}
+
+func (st *State) currentDraftAdjustments() rime.ThemeAdjustments {
+	return rime.ThemeAdjustments{
+		FontFace:            strings.TrimSpace(st.DraftFontFace.Peek()),
+		FontPoint:           st.DraftFontPoint.Peek(),
+		LabelFontPoint:      st.DraftLabelFontPoint.Peek(),
+		CommentFontPoint:    st.DraftCommentFontPoint.Peek(),
+		CornerRadius:        st.DraftCornerRadius.Peek(),
+		HilitedCornerRadius: st.DraftHilitedCornerRadius.Peek(),
+		BorderHeight:        st.DraftBorderHeight.Peek(),
+		BorderWidth:         st.DraftBorderWidth.Peek(),
+		Spacing:             st.DraftSpacing.Peek(),
+		LineSpacing:         st.DraftLineSpacing.Peek(),
+		ShadowSize:          st.DraftShadowSize.Peek(),
+		Translucency:        st.DraftTranslucency.Peek(),
+		CandidateListLayout: st.DraftLayout.Peek(),
+		InlinePreedit:       st.DraftInlinePreedit.Peek(),
+	}
 }
 
 func (st *State) StartConfigWatcher(c *ui.Context) func() {
@@ -1833,15 +2029,24 @@ func (st *State) SaveManagedTheme(c *ui.Context, force bool) {
 		fp := cfg.Fingerprint
 		expected = &fp
 	}
-	adj := rime.ThemeAdjustments{
-		FontPoint:           st.DraftFontPoint.Peek(),
-		LabelFontPoint:      st.DraftLabelFontPoint.Peek(),
-		CornerRadius:        st.DraftCornerRadius.Peek(),
-		CandidateListLayout: st.DraftLayout.Peek(),
-		InlinePreedit:       st.DraftInlinePreedit.Peek(),
-	}
+	adj := st.currentDraftAdjustments()
+	light := st.DraftLightPalette.Peek()
+	dark := st.DraftDarkPalette.Peek()
 	baseID := st.DraftBaseTheme.Peek()
-	newFP, err := rime.ApplyManagedTheme(cfg.SquirrelCustomPath, expected, baseID, adj)
+
+	// Automatically snapshot configs before applying a managed theme (red-line protection).
+	if snapInfo, snapErr := snapshot.Create(st.Paths, snapshot.CreateOptions{
+		Type:    snapshot.TypeConfig,
+		Trigger: snapshot.TriggerAuto,
+		Reason:  "应用外观主题前",
+	}); snapErr == nil {
+		st.appendLog("自动快照", fmt.Sprintf("已备份当前配置（%s）", snapInfo.ID), false)
+		if snaps, lerr := snapshot.List(st.Paths); lerr == nil {
+			st.Snapshots.Set(snaps)
+		}
+	}
+
+	newFP, err := rime.ApplyManagedPalettes(cfg.SquirrelCustomPath, expected, light, dark, adj)
 	if errors.Is(err, rime.ErrExternalModified) {
 		st.promptConflict("squirrel.custom.yaml", func() { st.Refresh(c) }, func() { st.SaveManagedTheme(c, true) })
 		return
@@ -1854,6 +2059,8 @@ func (st *State) SaveManagedTheme(c *ui.Context, force bool) {
 	cfg.Fingerprint = newFP
 	cfg.UsingManaged = true
 	cfg.BaseThemeID = baseID
+	cfg.LightPalette = light
+	cfg.DarkPalette = dark
 	cfg.ColorScheme = rime.ManagedLightScheme
 	cfg.ColorSchemeDark = rime.ManagedDarkScheme
 	cfg.Adjustments = adj
@@ -1861,8 +2068,130 @@ func (st *State) SaveManagedTheme(c *ui.Context, force bool) {
 	st.AppearanceDirty.Set(false)
 	st.PendingDeploy.Set(true)
 	st.recordWatchedMtimes(st.Paths.RimeDir)
-	st.appendLog("Patch squirrel.custom.yaml", fmt.Sprintf("应用托管主题 %s（字号 %d / 圆角 %d / %s）", baseID, adj.FontPoint, adj.CornerRadius, adj.CandidateListLayout), false)
-	c.Toast("已保存外观主题（重新部署后生效）")
+	st.appendLog("Patch squirrel.custom.yaml", fmt.Sprintf("应用托管主题 %s（字号 %d / 圆角 %d / 间距 %d / %s）", light.Name, adj.FontPoint, adj.CornerRadius, adj.Spacing, adj.CandidateListLayout), false)
+	c.Toast("已保存外观主题（已自动快照，重新部署后生效）")
+}
+
+func (st *State) ApplyPresetThemeImmediate(c *ui.Context, id string) {
+	st.SelectPresetTheme(id)
+	st.SaveManagedTheme(c, false)
+}
+
+func (st *State) ExportThemeYAML(c *ui.Context) {
+	if st.Win == nil {
+		return
+	}
+	light := st.DraftLightPalette.Peek()
+	dark := st.DraftDarkPalette.Peek()
+	adj := st.currentDraftAdjustments()
+	data, err := rime.ExportManagedThemeYAML(light, dark, adj)
+	if err != nil {
+		c.Toast("生成主题 YAML 失败：" + err.Error())
+		return
+	}
+	win := st.Win
+	go func() {
+		outPath, err := mygo.Dialog.Save(mygo.SaveDialogOptions{
+			Parent:      win,
+			Title:       "导出鼠管家主题 YAML",
+			DefaultPath: "squirrel-manager-theme.yaml",
+			ButtonLabel: "导出",
+		})
+		if err != nil || strings.TrimSpace(outPath) == "" {
+			return
+		}
+		werr := os.WriteFile(outPath, data, 0o644)
+		c.Post(func() {
+			if werr != nil {
+				c.Toast("导出主题失败：" + werr.Error())
+				return
+			}
+			st.appendLog("导出主题 YAML", rime.ShortPath(outPath, st.Paths.HomeDir), false)
+			c.Toast("已导出主题到 " + rime.ShortPath(outPath, st.Paths.HomeDir))
+		})
+	}()
+}
+
+func (st *State) ImportThemeYAML(c *ui.Context) {
+	if st.Win == nil {
+		return
+	}
+	win := st.Win
+	go func() {
+		paths, err := mygo.Dialog.Open(mygo.OpenDialogOptions{
+			Parent:      win,
+			Title:       "导入鼠管家主题 YAML",
+			ButtonLabel: "导入预览",
+			Filters: []mygo.FileFilter{
+				{Name: "YAML 主题文件", Extensions: []string{"yaml", "yml"}},
+			},
+		})
+		if err != nil || len(paths) == 0 || strings.TrimSpace(paths[0]) == "" {
+			return
+		}
+		sel := paths[0]
+		raw, rerr := os.ReadFile(sel)
+		if rerr != nil {
+			c.Post(func() { c.Toast("读取文件失败：" + rerr.Error()) })
+			return
+		}
+		light, dark, adj, perr := rime.ParseImportedThemeYAML(raw)
+		c.Post(func() {
+			if perr != nil {
+				st.appendLog("导入主题校验失败", perr.Error(), true)
+				c.Toast("主题文件不合法：" + perr.Error())
+				return
+			}
+			st.DraftBaseTheme.Set("imported")
+			st.DraftLightPalette.Set(light)
+			st.DraftDarkPalette.Set(dark)
+			st.DraftFontFace.Set(adj.FontFace)
+			st.DraftFontPoint.Set(adj.FontPoint)
+			st.DraftLabelFontPoint.Set(adj.LabelFontPoint)
+			st.DraftCommentFontPoint.Set(adj.CommentFontPoint)
+			st.DraftCornerRadius.Set(adj.CornerRadius)
+			st.DraftHilitedCornerRadius.Set(adj.HilitedCornerRadius)
+			st.DraftBorderHeight.Set(adj.BorderHeight)
+			st.DraftBorderWidth.Set(adj.BorderWidth)
+			st.DraftSpacing.Set(adj.Spacing)
+			st.DraftLineSpacing.Set(adj.LineSpacing)
+			st.DraftShadowSize.Set(adj.ShadowSize)
+			st.DraftTranslucency.Set(adj.Translucency)
+			st.DraftLayout.Set(adj.CandidateListLayout)
+			st.DraftInlinePreedit.Set(adj.InlinePreedit)
+			st.SyncColorInputsFromDraft()
+			st.AppearanceDirty.Set(true)
+			st.appendLog("导入主题预览", fmt.Sprintf("已载入 %s（%s），请预览后点击「应用外观设置」生效", filepath.Base(sel), light.Name), false)
+			c.Toast("已载入主题到预览草稿，确认效果后点击「应用外观设置」")
+		})
+	}()
+}
+
+func (st *State) ExtractWallpaperTheme(c *ui.Context) {
+	if st.WallpaperExtracting.Peek() {
+		return
+	}
+	st.WallpaperExtracting.Set(true)
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		res, err := rime.ExtractDesktopWallpaperPalette(ctx)
+		c.Post(func() {
+			st.WallpaperExtracting.Set(false)
+			if err != nil {
+				st.appendLog("壁纸取色失败", err.Error(), true)
+				c.Toast("壁纸取色失败：" + err.Error())
+				return
+			}
+			st.DraftBaseTheme.Set("wallpaper")
+			st.DraftLightPalette.Set(res.Light)
+			st.DraftDarkPalette.Set(res.Dark)
+			st.SyncColorInputsFromDraft()
+			st.AppearanceDirty.Set(true)
+			st.appendLog("壁纸取色成功", fmt.Sprintf("壁纸=%s · 主色=%s · 已生成浅/深配色草稿", filepath.Base(res.WallpaperPath), res.AccentHex), false)
+			c.Toast(fmt.Sprintf("已从壁纸提取主色 %s 并生成浅/深配色，预览后点击「应用外观设置」", res.AccentHex))
+		})
+	}()
 }
 
 func (st *State) SwitchToUserScheme(c *ui.Context, slot, schemeID string, force bool) {

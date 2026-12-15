@@ -1,11 +1,13 @@
 package rime
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 
 	"gopkg.in/yaml.v3"
@@ -14,9 +16,6 @@ import (
 const (
 	ManagedLightScheme = "squirrel_manager_light"
 	ManagedDarkScheme  = "squirrel_manager_dark"
-
-	BaseThemeCreamOrange = "cream_orange"
-	BaseThemeClearBlue   = "clear_blue"
 )
 
 // ThemePalette stores RGB/ARGB hex colors (#RRGGBB or #AARRGGBB) for UI preview and BGR YAML export.
@@ -40,82 +39,9 @@ type ThemePalette struct {
 type BaseTheme struct {
 	ID    string
 	Name  string
+	Tag   string
 	Light ThemePalette
 	Dark  ThemePalette
-}
-
-// BuiltinThemes returns the built-in base themes (奶油橙 Light/Dark & 清透蓝 Light/Dark).
-func BuiltinThemes() []BaseTheme {
-	return []BaseTheme{
-		{
-			ID:   BaseThemeCreamOrange,
-			Name: "奶油橙",
-			Light: ThemePalette{
-				Name:                    "奶油橙 Light",
-				BackColor:               "#F7FFF9EF",
-				BorderColor:             "#EAD9C2",
-				CandidateTextColor:      "#3B2F2F",
-				LabelColor:              "#C0A98F",
-				CommentTextColor:        "#A68B6B",
-				TextColor:               "#A68B6B",
-				HilitedTextColor:        "#3B2F2F",
-				HilitedCandidateBack:    "#FF9500",
-				HilitedCandidateText:    "#FFFFFF",
-				HilitedCandidateLabel:   "#FFF3E0",
-				HilitedCommentTextColor: "#FFF3E0",
-				HilitedBackColor:        "#F7FFF9EF",
-			},
-			Dark: ThemePalette{
-				Name:                    "奶油橙 Dark",
-				BackColor:               "#F52B2118",
-				BorderColor:             "#57432C",
-				CandidateTextColor:      "#F5E9D5",
-				LabelColor:              "#C7A87C",
-				CommentTextColor:        "#C7A87C",
-				TextColor:               "#C7A87C",
-				HilitedTextColor:        "#F5E9D5",
-				HilitedCandidateBack:    "#FF9F0A",
-				HilitedCandidateText:    "#FFFFFF",
-				HilitedCandidateLabel:   "#FFE3B3",
-				HilitedCommentTextColor: "#FFE3B3",
-				HilitedBackColor:        "#F52B2118",
-			},
-		},
-		{
-			ID:   BaseThemeClearBlue,
-			Name: "清透蓝",
-			Light: ThemePalette{
-				Name:                    "清透蓝 Light",
-				BackColor:               "#F5FFFFFF",
-				BorderColor:             "#D9D9DE",
-				CandidateTextColor:      "#262626",
-				LabelColor:              "#A6A6A6",
-				CommentTextColor:        "#8E8E93",
-				TextColor:               "#8E8E93",
-				HilitedTextColor:        "#262626",
-				HilitedCandidateBack:    "#007AFF",
-				HilitedCandidateText:    "#FFFFFF",
-				HilitedCandidateLabel:   "#D6E9FF",
-				HilitedCommentTextColor: "#EAF4FF",
-				HilitedBackColor:        "#F5FFFFFF",
-			},
-			Dark: ThemePalette{
-				Name:                    "清透蓝 Dark",
-				BackColor:               "#F52C2C2E",
-				BorderColor:             "#48484A",
-				CandidateTextColor:      "#F2F2F7",
-				LabelColor:              "#98989F",
-				CommentTextColor:        "#98989F",
-				TextColor:               "#98989F",
-				HilitedTextColor:        "#F2F2F7",
-				HilitedCandidateBack:    "#0A84FF",
-				HilitedCandidateText:    "#FFFFFF",
-				HilitedCandidateLabel:   "#D6E9FF",
-				HilitedCommentTextColor: "#EAF4FF",
-				HilitedBackColor:        "#F52C2C2E",
-			},
-		},
-	}
 }
 
 // FindBuiltinTheme looks up a built-in base theme by ID, falling back to cream_orange.
@@ -127,6 +53,72 @@ func FindBuiltinTheme(id string) BaseTheme {
 		}
 	}
 	return themes[0]
+}
+
+// NormalizeHexColor validates and normalizes a #RRGGBB or #AARRGGBB string.
+func NormalizeHexColor(raw string) (string, error) {
+	s := strings.TrimSpace(raw)
+	s = strings.TrimPrefix(s, "#")
+	s = strings.ToUpper(s)
+	if len(s) != 6 && len(s) != 8 {
+		return "", fmt.Errorf("无效的颜色值 %q（请输入 6 位 #RRGGBB 或 8 位 #AARRGGBB）", raw)
+	}
+	for _, ch := range s {
+		if !((ch >= '0' && ch <= '9') || (ch >= 'A' && ch <= 'F')) {
+			return "", fmt.Errorf("颜色值 %q 包含非法十六进制字符", raw)
+		}
+	}
+	return "#" + s, nil
+}
+
+// SplitColorAlpha splits #RRGGBB or #AARRGGBB into opaque #RRGGBB and alpha percentage (0..100).
+func SplitColorAlpha(hex string) (rgbHex string, alphaPct int) {
+	norm, err := NormalizeHexColor(hex)
+	if err != nil {
+		return "#FFFFFF", 100
+	}
+	s := strings.TrimPrefix(norm, "#")
+	if len(s) == 6 {
+		return "#" + s, 100
+	}
+	a, _ := strconv.ParseUint(s[:2], 16, 8)
+	pct := int((float64(a)/255.0)*100.0 + 0.5)
+	return "#" + s[2:], clampRange(pct, 0, 100)
+}
+
+// JoinColorAlpha combines an RGB hex (#RRGGBB or #AARRGGBB) with an alpha percentage (0..100).
+// When alphaPct >= 100 it returns 6-digit #RRGGBB; otherwise #AARRGGBB.
+func JoinColorAlpha(rgbHex string, alphaPct int) (string, error) {
+	norm, err := NormalizeHexColor(rgbHex)
+	if err != nil {
+		return "", err
+	}
+	s := strings.TrimPrefix(norm, "#")
+	if len(s) == 8 {
+		s = s[2:]
+	}
+	pct := clampRange(alphaPct, 0, 100)
+	if pct >= 100 {
+		return "#" + s, nil
+	}
+	a := uint8(float64(pct)/100.0*255.0 + 0.5)
+	return fmt.Sprintf("#%02X%s", a, s), nil
+}
+
+// SystemFontChoices returns curated macOS system & CJK font faces suitable for Squirrel candidate bars.
+func SystemFontChoices() []string {
+	return []string{
+		"", // 跟随系统默认
+		"PingFang SC",
+		"Hiragino Sans GB",
+		"SF Pro",
+		"Songti SC",
+		"Kaiti SC",
+		"Heiti SC",
+		"LXGW WenKai",
+		"Menlo",
+		"JetBrains Mono",
+	}
 }
 
 // PreviewHex converts #RRGGBB or #AARRGGBB into opaque #RRGGBB suitable for UI Hex preview.
@@ -185,11 +177,18 @@ func BGRHexToRGBHex(bgr string) (string, error) {
 
 // ThemeAdjustments holds the user-tunable layout and typography properties written INSIDE the managed preset blocks.
 type ThemeAdjustments struct {
+	FontFace            string // Empty = follow macOS/Squirrel default
 	FontPoint           int    // 12..24
 	LabelFontPoint      int    // 10..22
 	CommentFontPoint    int    // 10..22
 	CornerRadius        int    // 0..16
 	HilitedCornerRadius int    // 0..16
+	BorderHeight        int    // -4..16 (default -2)
+	BorderWidth         int    // -4..16 (default -2)
+	Spacing             int    // 0..20 (default 0)
+	LineSpacing         int    // 0..20 (default 0)
+	ShadowSize          int    // 0..12 (default 0)
+	Translucency        bool   // macOS vibrancy / blur
 	CandidateListLayout string // "linear" or "stacked"
 	InlinePreedit       bool
 }
@@ -197,11 +196,18 @@ type ThemeAdjustments struct {
 // DefaultThemeAdjustments returns defaults matching the reference Squirrel theme layout.
 func DefaultThemeAdjustments() ThemeAdjustments {
 	return ThemeAdjustments{
+		FontFace:            "",
 		FontPoint:           17,
 		LabelFontPoint:      12,
 		CommentFontPoint:    16,
 		CornerRadius:        10,
 		HilitedCornerRadius: 7,
+		BorderHeight:        -2,
+		BorderWidth:         -2,
+		Spacing:             0,
+		LineSpacing:         0,
+		ShadowSize:          0,
+		Translucency:        false,
 		CandidateListLayout: "linear",
 		InlinePreedit:       true,
 	}
@@ -271,14 +277,19 @@ func BuildManagedThemeNode(p ThemePalette, adj ThemeAdjustments) (*yaml.Node, er
 	addStr("text_orientation", "horizontal")
 	addBool("inline_preedit", adj.InlinePreedit)
 	addBool("inline_candidate", false)
-	addBool("translucency", false)
+	addBool("translucency", adj.Translucency)
 	addInt("corner_radius", corner)
 	addInt("hilited_corner_radius", hiCorner)
-	addInt("border_height", -2)
-	addInt("border_width", -2)
-	addInt("line_spacing", 0)
-	addInt("spacing", 0)
-	addInt("shadow_size", 0)
+	addInt("border_height", clampRange(adj.BorderHeight, -4, 16))
+	addInt("border_width", clampRange(adj.BorderWidth, -4, 16))
+	addInt("line_spacing", clampRange(adj.LineSpacing, 0, 20))
+	addInt("spacing", clampRange(adj.Spacing, 0, 20))
+	addInt("shadow_size", clampRange(adj.ShadowSize, 0, 12))
+	if ff := strings.TrimSpace(adj.FontFace); ff != "" {
+		addStr("font_face", ff)
+		addStr("label_font_face", ff)
+		addStr("comment_font_face", ff)
+	}
 	addInt("font_point", fontPt)
 	addInt("label_font_point", labelPt)
 	addInt("comment_font_point", commentPt)
@@ -375,7 +386,7 @@ func (u UserSchemeInfo) DisplayLabel() string {
 	return base + " · 浅色"
 }
 
-// AppearanceSettings holds the current theme selection, adjustments, user schemes, and per-app rules.
+// AppearanceSettings holds the current theme selection, adjustments, palettes, user schemes, and per-app rules.
 type AppearanceSettings struct {
 	SquirrelCustomPath string
 	Fingerprint        FileFingerprint
@@ -383,6 +394,8 @@ type AppearanceSettings struct {
 	ColorSchemeDark    string
 	UsingManaged       bool
 	BaseThemeID        string
+	LightPalette       ThemePalette
+	DarkPalette        ThemePalette
 	Adjustments        ThemeAdjustments
 	UserSchemes        []UserSchemeInfo
 	AppRules           []AppOptionRule
@@ -398,10 +411,13 @@ func ReadAppearanceSettings(rimeDir string) (AppearanceSettings, error) {
 		return AppearanceSettings{}, err
 	}
 
+	defTheme := FindBuiltinTheme(BaseThemeCreamOrange)
 	res := AppearanceSettings{
 		SquirrelCustomPath: sqCustomPath,
 		Fingerprint:        fp,
 		BaseThemeID:        BaseThemeCreamOrange,
+		LightPalette:       defTheme.Light,
+		DarkPalette:        defTheme.Dark,
 		Adjustments:        DefaultThemeAdjustments(),
 	}
 
@@ -456,12 +472,19 @@ func ReadAppearanceSettings(rimeDir string) (AppearanceSettings, error) {
 		return res.UserSchemes[i].ID < res.UserSchemes[j].ID
 	})
 
-	// Read initial adjustments from active scheme first (so user's own theme settings are preserved in draft!),
-	// falling back to managed light scheme.
+	// Read initial adjustments & palettes from active scheme first (so user's own theme settings are preserved in draft!),
+	// falling back to managed light/dark schemes.
 	if activeMap, ok := allSchemes[res.ColorScheme]; ok {
 		readAdjustmentsFromSchemeMap(activeMap, &res)
+		res.LightPalette = readPaletteFromSchemeMap(activeMap, res.LightPalette)
 	} else if managedMap, ok := allSchemes[ManagedLightScheme]; ok {
 		readAdjustmentsFromSchemeMap(managedMap, &res)
+		res.LightPalette = readPaletteFromSchemeMap(managedMap, res.LightPalette)
+	}
+	if activeDarkMap, ok := allSchemes[res.ColorSchemeDark]; ok {
+		res.DarkPalette = readPaletteFromSchemeMap(activeDarkMap, res.DarkPalette)
+	} else if managedDarkMap, ok := allSchemes[ManagedDarkScheme]; ok {
+		res.DarkPalette = readPaletteFromSchemeMap(managedDarkMap, res.DarkPalette)
 	}
 
 	// Read app_options/<bundle_id>/ascii_mode (both slash-path and nested forms)
@@ -518,11 +541,18 @@ func ReadAppearanceSettings(rimeDir string) (AppearanceSettings, error) {
 
 func readAdjustmentsFromSchemeMap(m map[string]any, res *AppearanceSettings) {
 	if name, ok := m["name"].(string); ok {
-		if strings.Contains(name, "清透蓝") || strings.Contains(strings.ToLower(name), "blue") {
-			res.BaseThemeID = BaseThemeClearBlue
-		} else if strings.Contains(name, "奶油橙") || strings.Contains(strings.ToLower(name), "cream") {
-			res.BaseThemeID = BaseThemeCreamOrange
+		lower := strings.ToLower(name)
+		for _, bt := range BuiltinThemes() {
+			if strings.Contains(name, bt.Name) || strings.Contains(lower, strings.ReplaceAll(bt.ID, "_", " ")) {
+				res.BaseThemeID = bt.ID
+				res.LightPalette = bt.Light
+				res.DarkPalette = bt.Dark
+				break
+			}
 		}
+	}
+	if v, ok := lookupString(m, "font_face"); ok {
+		res.Adjustments.FontFace = strings.TrimSpace(v)
 	}
 	if v, ok := lookupInt(m, "font_point"); ok {
 		res.Adjustments.FontPoint = clampRange(v, 12, 24)
@@ -539,6 +569,24 @@ func readAdjustmentsFromSchemeMap(m map[string]any, res *AppearanceSettings) {
 	if v, ok := lookupInt(m, "hilited_corner_radius"); ok {
 		res.Adjustments.HilitedCornerRadius = clampRange(v, 0, 16)
 	}
+	if v, ok := lookupInt(m, "border_height"); ok {
+		res.Adjustments.BorderHeight = clampRange(v, -4, 16)
+	}
+	if v, ok := lookupInt(m, "border_width"); ok {
+		res.Adjustments.BorderWidth = clampRange(v, -4, 16)
+	}
+	if v, ok := lookupInt(m, "spacing"); ok {
+		res.Adjustments.Spacing = clampRange(v, 0, 20)
+	}
+	if v, ok := lookupInt(m, "line_spacing"); ok {
+		res.Adjustments.LineSpacing = clampRange(v, 0, 20)
+	}
+	if v, ok := lookupInt(m, "shadow_size"); ok {
+		res.Adjustments.ShadowSize = clampRange(v, 0, 12)
+	}
+	if v, ok := lookupBool(m, "translucency"); ok {
+		res.Adjustments.Translucency = v
+	}
 	if v, ok := lookupString(m, "candidate_list_layout"); ok && (v == "linear" || v == "stacked") {
 		res.Adjustments.CandidateListLayout = v
 	}
@@ -547,15 +595,82 @@ func readAdjustmentsFromSchemeMap(m map[string]any, res *AppearanceSettings) {
 	}
 }
 
-// ApplyManagedTheme writes squirrel_manager_light & squirrel_manager_dark blocks and points
-// style/color_scheme & style/color_scheme_dark to them, leaving all user schemes untouched.
+func readPaletteFromSchemeMap(m map[string]any, fallback ThemePalette) ThemePalette {
+	p := fallback
+	if name, ok := m["name"].(string); ok && strings.TrimSpace(name) != "" {
+		p.Name = strings.TrimSpace(name)
+	}
+	readColor := func(key string, dst *string) {
+		raw, ok := m[key]
+		if !ok || raw == nil {
+			return
+		}
+		var bgrStr string
+		switch v := raw.(type) {
+		case string:
+			bgrStr = strings.TrimSpace(v)
+		case int:
+			if v > 0xFFFFFF {
+				bgrStr = fmt.Sprintf("0x%08X", uint64(v))
+			} else if v >= 0 {
+				bgrStr = fmt.Sprintf("0x%06X", uint64(v))
+			}
+		case int64:
+			if v > 0xFFFFFF {
+				bgrStr = fmt.Sprintf("0x%08X", uint64(v))
+			} else if v >= 0 {
+				bgrStr = fmt.Sprintf("0x%06X", uint64(v))
+			}
+		case uint64:
+			if v > 0xFFFFFF {
+				bgrStr = fmt.Sprintf("0x%08X", v)
+			} else {
+				bgrStr = fmt.Sprintf("0x%06X", v)
+			}
+		}
+		if bgrStr == "" {
+			return
+		}
+		if rgb, err := BGRHexToRGBHex(bgrStr); err == nil {
+			*dst = rgb
+		}
+	}
+	readColor("back_color", &p.BackColor)
+	readColor("border_color", &p.BorderColor)
+	readColor("candidate_text_color", &p.CandidateTextColor)
+	readColor("label_color", &p.LabelColor)
+	readColor("comment_text_color", &p.CommentTextColor)
+	readColor("text_color", &p.TextColor)
+	readColor("hilited_text_color", &p.HilitedTextColor)
+	readColor("hilited_candidate_back_color", &p.HilitedCandidateBack)
+	readColor("hilited_candidate_text_color", &p.HilitedCandidateText)
+	readColor("hilited_candidate_label_color", &p.HilitedCandidateLabel)
+	readColor("hilited_comment_text_color", &p.HilitedCommentTextColor)
+	readColor("hilited_back_color", &p.HilitedBackColor)
+	return p
+}
+
+// ApplyManagedTheme writes squirrel_manager_light & squirrel_manager_dark blocks for a built-in preset
+// and points style/color_scheme & style/color_scheme_dark to them, leaving all user schemes untouched.
 func ApplyManagedTheme(squirrelCustomPath string, expected *FileFingerprint, baseThemeID string, adj ThemeAdjustments) (FileFingerprint, error) {
 	theme := FindBuiltinTheme(baseThemeID)
-	lightNode, err := BuildManagedThemeNode(theme.Light, adj)
+	return ApplyManagedPalettes(squirrelCustomPath, expected, theme.Light, theme.Dark, adj)
+}
+
+// ApplyManagedPalettes writes custom Light & Dark ThemePalettes into squirrel_manager_light &
+// squirrel_manager_dark and points style/color_scheme & style/color_scheme_dark to them.
+func ApplyManagedPalettes(squirrelCustomPath string, expected *FileFingerprint, light, dark ThemePalette, adj ThemeAdjustments) (FileFingerprint, error) {
+	if strings.TrimSpace(light.Name) == "" {
+		light.Name = "鼠管家自定义 Light"
+	}
+	if strings.TrimSpace(dark.Name) == "" {
+		dark.Name = "鼠管家自定义 Dark"
+	}
+	lightNode, err := BuildManagedThemeNode(light, adj)
 	if err != nil {
 		return FileFingerprint{}, err
 	}
-	darkNode, err := BuildManagedThemeNode(theme.Dark, adj)
+	darkNode, err := BuildManagedThemeNode(dark, adj)
 	if err != nil {
 		return FileFingerprint{}, err
 	}
@@ -565,6 +680,138 @@ func ApplyManagedTheme(squirrelCustomPath string, expected *FileFingerprint, bas
 		SetOp("style/color_scheme", ManagedLightScheme),
 		SetOp("style/color_scheme_dark", ManagedDarkScheme),
 	})
+}
+
+// ExportManagedThemeYAML exports the managed light & dark theme blocks as a standalone YAML snippet.
+func ExportManagedThemeYAML(light, dark ThemePalette, adj ThemeAdjustments) ([]byte, error) {
+	lightNode, err := BuildManagedThemeNode(light, adj)
+	if err != nil {
+		return nil, err
+	}
+	darkNode, err := BuildManagedThemeNode(dark, adj)
+	if err != nil {
+		return nil, err
+	}
+	root := &yaml.Node{
+		Kind: yaml.MappingNode,
+		Tag:  "!!map",
+		Content: []*yaml.Node{
+			{Kind: yaml.ScalarNode, Tag: "!!str", Value: ManagedLightScheme},
+			lightNode,
+			{Kind: yaml.ScalarNode, Tag: "!!str", Value: ManagedDarkScheme},
+			darkNode,
+		},
+	}
+	var buf bytes.Buffer
+	buf.WriteString("# 鼠管家 (Squirrel Manager) 主题配置文件\n")
+	buf.WriteString("# 仅包含托管主题块（squirrel_manager_light / squirrel_manager_dark），可在外观页直接导入\n")
+	enc := yaml.NewEncoder(&buf)
+	enc.SetIndent(2)
+	if err := enc.Encode(root); err != nil {
+		return nil, err
+	}
+	_ = enc.Close()
+	return buf.Bytes(), nil
+}
+
+// ParseImportedThemeYAML validates and parses a standalone theme YAML snippet exported by Squirrel Manager
+// (or a preset_color_schemes snippet containing squirrel_manager_light/dark).
+func ParseImportedThemeYAML(data []byte) (light, dark ThemePalette, adj ThemeAdjustments, err error) {
+	if len(bytes.TrimSpace(data)) == 0 {
+		return ThemePalette{}, ThemePalette{}, ThemeAdjustments{}, errors.New("导入的主题文件为空")
+	}
+	var doc map[string]any
+	if err := yaml.Unmarshal(data, &doc); err != nil {
+		return ThemePalette{}, ThemePalette{}, ThemeAdjustments{}, fmt.Errorf("YAML 语法错误: %w", err)
+	}
+	if len(doc) == 0 {
+		return ThemePalette{}, ThemePalette{}, ThemeAdjustments{}, errors.New("未解析到有效的 YAML 映射结构")
+	}
+
+	// Support either top-level squirrel_manager_light/dark OR nested under preset_color_schemes / patch
+	schemes := doc
+	if p, ok := doc["patch"].(map[string]any); ok {
+		schemes = p
+	}
+	if nested, ok := schemes["preset_color_schemes"].(map[string]any); ok {
+		schemes = nested
+	}
+
+	lightRaw, hasLight := schemes[ManagedLightScheme].(map[string]any)
+	darkRaw, hasDark := schemes[ManagedDarkScheme].(map[string]any)
+	if !hasLight && !hasDark {
+		return ThemePalette{}, ThemePalette{}, ThemeAdjustments{},
+			fmt.Errorf("未找到托管主题块 %s 或 %s，请确认文件是由鼠管家导出的主题片段", ManagedLightScheme, ManagedDarkScheme)
+	}
+
+	// Validate color fields strictly so malformed files are rejected cleanly
+	validateSchemeColors := func(blockName string, m map[string]any) error {
+		colorKeys := []string{
+			"back_color", "border_color", "candidate_text_color", "label_color",
+			"comment_text_color", "text_color", "hilited_text_color",
+			"hilited_candidate_back_color", "hilited_candidate_text_color",
+			"hilited_candidate_label_color", "hilited_comment_text_color", "hilited_back_color",
+		}
+		validCount := 0
+		for _, k := range colorKeys {
+			v, exists := m[k]
+			if !exists || v == nil {
+				continue
+			}
+			switch tv := v.(type) {
+			case string:
+				if _, err := BGRHexToRGBHex(tv); err != nil {
+					return fmt.Errorf("%s.%s 颜色值无效: %w", blockName, k, err)
+				}
+				validCount++
+			case int, int64, uint64:
+				validCount++
+			default:
+				return fmt.Errorf("%s.%s 必须是 0x 十六进制颜色值", blockName, k)
+			}
+		}
+		if validCount == 0 {
+			return fmt.Errorf("%s 缺少有效配色字段", blockName)
+		}
+		return nil
+	}
+
+	if hasLight {
+		if err := validateSchemeColors(ManagedLightScheme, lightRaw); err != nil {
+			return ThemePalette{}, ThemePalette{}, ThemeAdjustments{}, err
+		}
+	}
+	if hasDark {
+		if err := validateSchemeColors(ManagedDarkScheme, darkRaw); err != nil {
+			return ThemePalette{}, ThemePalette{}, ThemeAdjustments{}, err
+		}
+	}
+
+	defTheme := FindBuiltinTheme(BaseThemeCreamOrange)
+	res := AppearanceSettings{
+		BaseThemeID:  BaseThemeCreamOrange,
+		LightPalette: defTheme.Light,
+		DarkPalette:  defTheme.Dark,
+		Adjustments:  DefaultThemeAdjustments(),
+	}
+	if hasLight {
+		readAdjustmentsFromSchemeMap(lightRaw, &res)
+		res.LightPalette = readPaletteFromSchemeMap(lightRaw, res.LightPalette)
+	}
+	if hasDark {
+		if !hasLight {
+			readAdjustmentsFromSchemeMap(darkRaw, &res)
+		}
+		res.DarkPalette = readPaletteFromSchemeMap(darkRaw, res.DarkPalette)
+	} else {
+		res.DarkPalette = res.LightPalette
+		res.DarkPalette.Name = strings.TrimSuffix(res.LightPalette.Name, " Light") + " Dark"
+	}
+	if !hasLight && hasDark {
+		res.LightPalette = res.DarkPalette
+		res.LightPalette.Name = strings.TrimSuffix(res.DarkPalette.Name, " Dark") + " Light"
+	}
+	return res.LightPalette, res.DarkPalette, res.Adjustments, nil
 }
 
 // SelectUserScheme switches style/color_scheme (if lightScheme != "") and/or style/color_scheme_dark
