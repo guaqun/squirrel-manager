@@ -147,16 +147,40 @@ func IsSquirrelRunning() bool {
 	return cmd.Run() == nil
 }
 
+// createSudoAskpassHelper writes a temporary 0700 osascript askpass helper so Homebrew's
+// `sudo -A /usr/sbin/installer` can prompt via a native macOS hidden-password dialog in GUI .app mode.
+// Squirrel Manager never reads, logs, or stores the password.
+func createSudoAskpassHelper() (string, func(), error) {
+	dir, err := os.MkdirTemp("", "squirrel-askpass-*")
+	if err != nil {
+		return "", func() {}, err
+	}
+	cleanup := func() { _ = os.RemoveAll(dir) }
+	scriptPath := filepath.Join(dir, "askpass.sh")
+	script := "#!/bin/sh\n" +
+		"/usr/bin/osascript -e 'display dialog \"安装或升级鼠须管输入法需要管理员权限，请输入 macOS 登录密码：\" default answer \"\" with title \"鼠管家\" with icon caution with hidden answer' -e 'text returned of result'\n"
+	if err := os.WriteFile(scriptPath, []byte(script), 0o700); err != nil {
+		cleanup()
+		return "", func() {}, err
+	}
+	return scriptPath, cleanup, nil
+}
+
 // InstallSquirrelViaBrew installs squirrel-app via Homebrew cask with streaming output and cancellation.
 func InstallSquirrelViaBrew(ctx context.Context, brewPath, homeDir string, onLine func(string)) (string, error) {
 	if brewPath == "" {
 		return "", errors.New("未检测到 Homebrew，请前往官方下载页手动安装")
 	}
+	extraEnv := []string{"HOMEBREW_NO_AUTO_UPDATE=1", "HOMEBREW_NO_ENV_HINTS=1"}
+	if askpass, cleanup, err := createSudoAskpassHelper(); err == nil {
+		defer cleanup()
+		extraEnv = append(extraEnv, "SUDO_ASKPASS="+askpass)
+	}
 	return runner.RunStreaming(
 		ctx,
 		brewPath,
 		[]string{"install", "--cask", "squirrel-app"},
-		[]string{"HOMEBREW_NO_AUTO_UPDATE=1", "HOMEBREW_NO_ENV_HINTS=1"},
+		extraEnv,
 		homeDir,
 		onLine,
 	)
@@ -167,11 +191,16 @@ func UpgradeSquirrelViaBrew(ctx context.Context, brewPath, homeDir string, onLin
 	if brewPath == "" {
 		return "", errors.New("未检测到 Homebrew，无法通过 brew 升级")
 	}
+	extraEnv := []string{"HOMEBREW_NO_AUTO_UPDATE=1", "HOMEBREW_NO_ENV_HINTS=1"}
+	if askpass, cleanup, err := createSudoAskpassHelper(); err == nil {
+		defer cleanup()
+		extraEnv = append(extraEnv, "SUDO_ASKPASS="+askpass)
+	}
 	return runner.RunStreaming(
 		ctx,
 		brewPath,
 		[]string{"upgrade", "--cask", "squirrel-app"},
-		[]string{"HOMEBREW_NO_AUTO_UPDATE=1", "HOMEBREW_NO_ENV_HINTS=1"},
+		extraEnv,
 		homeDir,
 		onLine,
 	)
