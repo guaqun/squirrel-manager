@@ -456,7 +456,7 @@ func activityLogDialog(st *State) {
 				ui.Button("复制").Tooltip("复制脱敏日志到剪贴板").Style(compactBtn).OnClick(func() {
 					st.CopyLogs(c)
 				})
-				ui.Button("导出…").Tooltip("导出脱敏日志文件").Style(compactBtn).OnClick(func() {
+				ui.Button("导出").Tooltip("导出脱敏日志文件").Style(compactBtn).OnClick(func() {
 					st.ExportLogs(c)
 				})
 				ui.Button("清空").Tooltip("清空操作日志列表").Style(compactBtn).OnClick(func() {

@@ -113,9 +113,9 @@ func schemasView(st *State) {
 			}
 
 			ui.Column().Style(cardStyle).Children(func() {
-				ui.Column().Style(s.Gap(2)).Children(func() {
+				ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween)).Children(func() {
 					ui.Text(fmt.Sprintf("已安装输入方案（%d 个，已启用 %d 个）", len(snap.Schemas), enabledCount)).Style(cardTitle)
-					ui.Text("启用与排序写入 default.custom.yaml → schema_list，排在第一位的为默认方案；至少保留一个已启用方案。").Style(mutedText)
+					ui.Text("排在第一位为默认方案").Style(mutedText)
 				})
 
 				if len(snap.Schemas) == 0 {
@@ -131,17 +131,18 @@ func schemasView(st *State) {
 								enabledIdx++
 							}
 							ui.Row().Style(subRowStyle).Children(func() {
-								ui.Column().Style(s.Gap(2), s.Grow(1), s.MinWidth(0)).Children(func() {
-									ui.Row().Style(s.Align(s.Center), s.Gap(6)).Children(func() {
-										ui.Text(sc.Name).Style(s.FontSize(13), s.FontWeight(s.Semibold))
-										if sc.IsCurrent {
-											ui.Text("当前使用").Style(pillAccent)
-										}
-										if myEnabledPos == 0 {
-											ui.Text("默认").Style(pillSuccess)
-										}
-									})
-									ui.Text(sc.ID).Style(monoText, s.TextColor(s.Palette.TextMuted))
+								displayName := sc.Name
+								if displayName == "" {
+									displayName = sc.ID
+								}
+								ui.Row().Style(s.Align(s.Center), s.Gap(6), s.Grow(1), s.MinWidth(0)).Tooltip(sc.ID).Children(func() {
+									ui.Text(displayName).Style(s.FontSize(13), s.FontWeight(s.Semibold))
+									if sc.IsCurrent {
+										ui.Text("当前使用").Style(pillAccent)
+									}
+									if myEnabledPos == 0 {
+										ui.Text("默认").Style(pillSuccess)
+									}
 								})
 
 								ui.Row().Style(s.Align(s.Center), s.Gap(6)).Children(func() {

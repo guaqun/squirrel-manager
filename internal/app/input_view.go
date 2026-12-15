@@ -109,24 +109,23 @@ func shiftSelectorRow(st *State, c *ui.Context, label, keyName, currentVal strin
 }
 
 func renderSchemaSwitchRow(st *State, c *ui.Context, sw rime.SchemaSwitch) {
-	state0 := "关闭 (0)"
-	state1 := "开启 (1)"
-	if len(sw.States) >= 2 {
-		state0 = sw.States[0] + " (0)"
-		state1 = sw.States[1] + " (1)"
-	}
 	isOn := ui.NewSignal(sw.EffectiveReset == 1)
+	title, offDesc, onDesc := friendlySwitchCopy(sw)
 
 	ui.Row().Style(subRowStyle).Children(func() {
 		ui.Column().Style(s.Gap(2), s.Grow(1), s.MinWidth(0)).Children(func() {
 			ui.Row().Style(s.Align(s.Center), s.Gap(8)).Children(func() {
-				ui.Text(friendlySwitchName(sw.Name)).Style(s.FontSize(13), s.FontWeight(s.Semibold))
-				ui.Text(fmt.Sprintf("@%d · %s", sw.Index, sw.Name)).Style(monoText, s.TextColor(s.Palette.TextMuted))
+				ui.Text(title).Style(s.FontSize(13), s.FontWeight(s.Semibold))
 				if sw.HasOverride {
 					ui.Text("已自定义").Style(pillAccent)
 				}
 			})
-			ui.Text(fmt.Sprintf("状态：%s / %s", state0, state1)).Style(mutedText)
+			ui.Text(func() string {
+				if isOn.Get() {
+					return "当前：" + onDesc
+				}
+				return "当前：" + offDesc
+			}).Style(mutedText)
 		})
 
 		ui.Switch(isOn, "").OnChange(func() {
@@ -139,21 +138,25 @@ func renderSchemaSwitchRow(st *State, c *ui.Context, sw rime.SchemaSwitch) {
 	})
 }
 
-func friendlySwitchName(name string) string {
-	switch name {
+func friendlySwitchCopy(sw rime.SchemaSwitch) (title, offDesc, onDesc string) {
+	switch sw.Name {
 	case "ascii_mode":
-		return "默认中英文"
+		return "默认英文输入", "默认中文", "默认英文"
 	case "ascii_punct":
-		return "中英文标点"
+		return "英文标点", "中文标点（，。）", "英文标点（,.）"
 	case "traditionalization":
-		return "简繁体转换"
+		return "繁体中文", "简体输出", "繁体输出"
 	case "emoji":
-		return "Emoji 候选项"
+		return "Emoji 候选", "隐藏 Emoji", "显示 Emoji"
 	case "full_shape":
-		return "全角 / 半角"
+		return "全角字符", "半角", "全角"
 	case "search_single_char":
-		return "单字模式"
+		return "单字模式", "正常词组", "仅显示单字"
 	default:
-		return name
+		off, on := "关闭", "开启"
+		if len(sw.States) >= 2 {
+			off, on = sw.States[0], sw.States[1]
+		}
+		return sw.Name, off, on
 	}
 }

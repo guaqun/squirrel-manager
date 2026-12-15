@@ -30,7 +30,7 @@ func settingsView(st *State) {
 				ui.Button("复制脱敏日志").Style(compactBtn).OnClick(func() {
 					st.CopyLogs(c)
 				})
-				ui.Button("导出日志文件…").Style(compactBtn).OnClick(func() {
+				ui.Button("导出日志文件").Tooltip("导出脱敏诊断日志（家目录自动替换为 ~）").Style(compactBtn).OnClick(func() {
 					st.ExportLogs(c)
 				})
 			})

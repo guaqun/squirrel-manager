@@ -212,7 +212,7 @@ func backupView(st *State) {
 					ui.Button("新建配置快照").Style(compactBtn).Disabled(st.IsBusy).OnClick(func() {
 						st.CreateSnapshot(c, snapshot.TypeConfig, "手动配置快照")
 					})
-					ui.Button("新建完整快照…").Style(compactBtn).Disabled(st.IsBusy).OnClick(func() {
+					ui.Button("新建完整快照").Tooltip("备份配置并包含用户词库（*.userdb）").Style(compactBtn).Disabled(st.IsBusy).OnClick(func() {
 						st.ConfirmFullSnapshot.Set(true)
 					})
 				})
@@ -277,7 +277,7 @@ func backupView(st *State) {
 									st.ViewingSnapshot.Set(sp)
 									st.SnapshotDetailOpen.Set(true)
 								})
-								ui.Button("恢复…").Style(compactBtn).Disabled(st.IsBusy).OnClick(func() {
+								ui.Button("恢复").Tooltip("恢复到此快照（恢复前自动备份当前配置）").Style(compactBtn).Disabled(st.IsBusy).OnClick(func() {
 									st.PendingRestoreSnap.Set(sp)
 									st.RestoreIncludeUserDB.Set(false)
 									st.ConfirmRestoreSnapshot.Set(true)
@@ -367,7 +367,7 @@ func renderSyncBackendForm(st *State, c *ui.Context, mode int, markDirtyOnChange
 					OnChange(onEdit).
 					Label("同步目录").
 					Style(s.Grow(1))
-				ui.Button("选择目录…").Style(compactBtn).OnClick(func() {
+				ui.Button("选择目录").Tooltip("选择本地或云盘同步目录").Style(compactBtn).OnClick(func() {
 					st.ChooseSyncDir(c)
 				})
 			})

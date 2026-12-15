@@ -69,16 +69,16 @@ func phrasesView(st *State) {
 					Style(s.Grow(2))
 
 				ui.TextInput(st.PhraseFormCode).
-					Placeholder("编码（小写字母/数字），如：xxlb").
+					Placeholder("编码，如：xxlb").
 					OnSubmit(func() { st.SubmitPhraseForm(c, false) }).
 					Label("编码").
 					Style(s.Grow(1))
 
 				ui.TextInput(st.PhraseFormWeight).
-					Placeholder("权重（可选整数）").
+					Placeholder("权重（可选）").
 					OnSubmit(func() { st.SubmitPhraseForm(c, false) }).
 					Label("权重").
-					Style(s.Width(130))
+					Style(s.Width(120))
 
 				ui.PrimaryButton(func() string {
 					if st.PhraseEditingLine.Get() >= 0 {
@@ -103,12 +103,12 @@ func phrasesView(st *State) {
 					return fmt.Sprintf("共 %d 条", len(filterPhrases(st.PhraseEntries.Get(), st.PhraseQuery.Get())))
 				}).Style(mutedText)
 
-				ui.Button("批量粘贴导入…").Style(compactBtn).OnClick(func() {
+				ui.Button("批量导入").Tooltip("批量粘贴多行短语并导入（支持 Tab 或空格分隔）").Style(compactBtn).OnClick(func() {
 					st.BatchBuf.Reset("")
 					st.BatchImportOpen.Set(true)
 				})
 
-				ui.Button("导出 txt…").Style(compactBtn).OnClick(func() {
+				ui.Button("导出 txt").Tooltip("将自定义短语导出为 txt 文件").Style(compactBtn).OnClick(func() {
 					st.ExportPhrases(c)
 				})
 			})

@@ -19,29 +19,79 @@ type cachedAppIconUI struct {
 var (
 	appIconUIMu    sync.RWMutex
 	appIconUICache = map[string]cachedAppIconUI{}
+	appIconLoading = map[string]bool{}
 )
 
-func resolveAppIconUI(bundleID, fallbackName string) (displayName string, img ui.ImageSource) {
+// PreloadAppIcons resolves macOS app icons & localized names asynchronously in a background goroutine
+// so opening the App Rules page never blocks the UI thread.
+func (st *State) PreloadAppIcons(c *ui.Context, rules []rime.AppOptionRule) {
+	seen := map[string]struct{}{}
+	var todo []string
+	addIfNeeded := func(bid string) {
+		bid = strings.TrimSpace(bid)
+		if bid == "" {
+			return
+		}
+		if _, dup := seen[bid]; dup {
+			return
+		}
+		seen[bid] = struct{}{}
+		appIconUIMu.RLock()
+		_, cached := appIconUICache[bid]
+		loading := appIconLoading[bid]
+		appIconUIMu.RUnlock()
+		if !cached && !loading {
+			todo = append(todo, bid)
+		}
+	}
+	for _, pa := range rime.PresetApps() {
+		addIfNeeded(pa.BundleID)
+	}
+	for _, r := range rules {
+		addIfNeeded(r.BundleID)
+	}
+	if len(todo) == 0 {
+		return
+	}
+
+	appIconUIMu.Lock()
+	for _, bid := range todo {
+		appIconLoading[bid] = true
+	}
+	appIconUIMu.Unlock()
+
+	go func() {
+		updated := false
+		for _, bid := range todo {
+			meta := rime.ResolveAppMeta(bid)
+			var decoded ui.ImageSource
+			if len(meta.IconPNG) > 0 {
+				if src, err := ui.DecodeImage(meta.IconPNG); err == nil {
+					decoded = src
+				}
+			}
+			appIconUIMu.Lock()
+			appIconUICache[bid] = cachedAppIconUI{name: meta.Name, img: decoded}
+			delete(appIconLoading, bid)
+			appIconUIMu.Unlock()
+			updated = true
+		}
+		if updated && c != nil {
+			c.Post(func() {
+				st.AppIconsVer.Set(st.AppIconsVer.Peek() + 1)
+			})
+		}
+	}()
+}
+
+// lookupCachedAppIconUI is a non-blocking cache lookup (0ms) used during UI rendering.
+func lookupCachedAppIconUI(bundleID, fallbackName string) (displayName string, img ui.ImageSource) {
 	appIconUIMu.RLock()
 	cached, ok := appIconUICache[bundleID]
 	appIconUIMu.RUnlock()
 
-	if !ok {
-		meta := rime.ResolveAppMeta(bundleID)
-		var decoded ui.ImageSource
-		if len(meta.IconPNG) > 0 {
-			if src, err := ui.DecodeImage(meta.IconPNG); err == nil {
-				decoded = src
-			}
-		}
-		cached = cachedAppIconUI{name: meta.Name, img: decoded}
-		appIconUIMu.Lock()
-		appIconUICache[bundleID] = cached
-		appIconUIMu.Unlock()
-	}
-
 	displayName = fallbackName
-	if cached.name != "" && (displayName == "" || displayName == bundleID) {
+	if ok && cached.name != "" && (displayName == "" || displayName == bundleID) {
 		displayName = cached.name
 	}
 	if displayName == "" {
@@ -81,13 +131,13 @@ func appRulesView(st *State) {
 					Placeholder("输入 Bundle ID 或点右侧选择应用").
 					Style(s.Grow(1))
 
-				ui.Button("选择 .app…").Style(compactBtn).OnClick(func() {
+				ui.Button("选择应用").Tooltip("从系统目录选择 .app 自动读取应用标识").Style(compactBtn).OnClick(func() {
 					st.PickAppForRule(c)
 				})
 
 				ui.Segmented(st.NewAppMode, "默认英文", "默认中文")
 
-				ui.PrimaryButton("添加").Style(compactBtn).OnClick(func() {
+				ui.PrimaryButton("添加").Tooltip("添加该应用的默认中/英文规则").Style(compactBtn).OnClick(func() {
 					bid := strings.TrimSpace(st.NewAppBundleID.Peek())
 					if bid == "" {
 						c.Toast("请输入或选择一个应用")
@@ -99,6 +149,7 @@ func appRulesView(st *State) {
 					}
 					st.SaveAppRule(c, bid, mode, false)
 					st.NewAppBundleID.Set("")
+					st.PreloadAppIcons(c, []rime.AppOptionRule{{BundleID: bid}})
 				})
 			})
 		})
@@ -107,6 +158,7 @@ func appRulesView(st *State) {
 		ui.Column().Style(cardStyle).Children(func() {
 			ui.Dynamic(func() {
 				cfg := st.AppearanceCfg.Get()
+				_ = st.AppIconsVer.Get()
 				ruleByID := map[string]rime.AppOptionMode{}
 				for _, r := range cfg.AppRules {
 					ruleByID[r.BundleID] = r.Mode
@@ -139,10 +191,10 @@ func appRulesView(st *State) {
 }
 
 func renderAppRuleRow(st *State, c *ui.Context, name, bundleID string, curMode rime.AppOptionMode) {
-	displayName, iconImg := resolveAppIconUI(bundleID, name)
+	displayName, iconImg := lookupCachedAppIconUI(bundleID, name)
 
 	ui.Row().Style(subRowStyle).Children(func() {
-		ui.Row().Style(s.Align(s.Center), s.Gap(10), s.Grow(1)).Children(func() {
+		ui.Row().Style(s.Align(s.Center), s.Gap(10), s.Grow(1)).Tooltip(bundleID).Children(func() {
 			if iconImg != nil {
 				src := iconImg
 				ui.Image(func() ui.ImageSource { return src }).Style(s.Width(30), s.Height(30), s.Radius(7))

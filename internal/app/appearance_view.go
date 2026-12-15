@@ -58,10 +58,10 @@ func appearanceView(st *State) {
 							st.ExtractWallpaperTheme(c)
 						})
 					})
-					ui.Button("导入 YAML…").Style(compactBtn).OnClick(func() {
+					ui.Button("导入 YAML").Tooltip("从外部 YAML 主题文件导入并预览").Style(compactBtn).OnClick(func() {
 						st.ImportThemeYAML(c)
 					})
-					ui.Button("导出 YAML…").Style(compactBtn).OnClick(func() {
+					ui.Button("导出 YAML").Tooltip("将当前托管主题导出为独立 YAML 文件").Style(compactBtn).OnClick(func() {
 						st.ExportThemeYAML(c)
 					})
 				})

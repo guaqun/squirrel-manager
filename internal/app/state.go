@@ -144,6 +144,7 @@ type State struct {
 	WallpaperExtracting      *ui.Signal[bool]
 	NewAppBundleID           *ui.Signal[string]
 	NewAppMode               *ui.Signal[int]
+	AppIconsVer              *ui.Signal[int]
 
 	// M2: Rime-ice updater & schema management
 	RimeIceCheck      *ui.Signal[catalog.UpdateCheckResult]
@@ -287,6 +288,7 @@ func NewState() *State {
 		WallpaperExtracting:      ui.NewSignal(false),
 		NewAppBundleID:           ui.NewSignal(""),
 		NewAppMode:               ui.NewSignal(0),
+		AppIconsVer:              ui.NewSignal(0),
 		RimeIceCheck:           ui.NewSignalFunc(catalog.UpdateCheckResult{}, nil),
 		RimeIceChecking:        ui.NewSignal(false),
 		PendingUpdatePlan:      ui.NewSignalFunc[*catalog.UpdatePlan](nil, nil),
@@ -544,6 +546,7 @@ func (st *State) Refresh(c *ui.Context) {
 			st.Loaded.Set(true)
 			st.Loading.Set(false)
 			st.appendLog("本地环境检测", formatDetectSummary(snap, rep), false)
+			st.PreloadAppIcons(c, appCfg.AppRules)
 		})
 	}()
 }
