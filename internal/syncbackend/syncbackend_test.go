@@ -239,8 +239,9 @@ func TestWebDAVBidirectionalMultiDeviceSync(t *testing.T) {
 		return rime.SyncResult{Outcome: rime.SyncSuccess, Message: "ok"}
 	}
 
+	staging := RemoteStagingDir(paths.AppDir, cfg, creds)
 	// 1st sync: pulls mac-B (1), pushes mac-A (1)
-	res1, err := RunRemoteSync(context.Background(), paths, client, "mac-A", localSyncHook, nil)
+	res1, err := runRemoteSync(context.Background(), staging, client, "mac-A", localSyncHook, nil)
 	if err != nil {
 		t.Fatalf("1st RunRemoteSync failed: %v", err)
 	}
@@ -257,7 +258,7 @@ func TestWebDAVBidirectionalMultiDeviceSync(t *testing.T) {
 	}
 
 	// 2nd sync with no changes: must skip both pull and push!
-	res2, err := RunRemoteSync(context.Background(), paths, client, "mac-A", localSyncHook, nil)
+	res2, err := runRemoteSync(context.Background(), staging, client, "mac-A", localSyncHook, nil)
 	if err != nil {
 		t.Fatalf("2nd RunRemoteSync failed: %v", err)
 	}
@@ -265,13 +266,22 @@ func TestWebDAVBidirectionalMultiDeviceSync(t *testing.T) {
 		t.Errorf("2nd sync should skip unchanged files, got %+v", res2)
 	}
 
-	// 3rd sync with wrong credentials: fails cleanly at Step 1 and leaves local staging intact!
+	// A cached local hash must not hide a missing remote object.
+	mu.Lock()
+	delete(remoteFiles, "/dav/rime-sync/mac-A/rime_ice.userdb.txt")
+	mu.Unlock()
+	repaired, err := runRemoteSync(context.Background(), staging, client, "mac-A", localSyncHook, nil)
+	if err != nil || repaired.Pushed != 1 {
+		t.Fatalf("missing object not re-uploaded: %+v err=%v", repaired, err)
+	}
+
+	// Wrong credentials: fails cleanly at Step 1 and leaves local staging intact!
 	badClient, _ := NewWebDAVClient(cfg, Credentials{WebDAVUser: "alice", WebDAVPass: "wrong"})
 	badClient.http = &http.Client{Transport: rt}
-	if _, err := RunRemoteSync(context.Background(), paths, badClient, "mac-A", localSyncHook, nil); err == nil {
+	if _, err := runRemoteSync(context.Background(), staging, badClient, "mac-A", localSyncHook, nil); err == nil {
 		t.Errorf("expected auth error with wrong WebDAV password")
 	}
-	gotLocalB, err := os.ReadFile(filepath.Join(StagingDir(paths.AppDir), "mac-B", "rime_ice.userdb.txt"))
+	gotLocalB, err := os.ReadFile(filepath.Join(staging, "mac-B", "rime_ice.userdb.txt"))
 	if err != nil || !strings.Contains(string(gotLocalB), "from device B") {
 		t.Errorf("failed sync should not corrupt local staging dir")
 	}
@@ -311,5 +321,115 @@ func TestScheduleConfigAndPlistGeneration(t *testing.T) {
 	plistInt := BuildLaunchAgentPlist("/Applications/鼠管家.app/Contents/MacOS/鼠管家", tmp, interval)
 	if !strings.Contains(plistInt, "<key>StartInterval</key>") || !strings.Contains(plistInt, "<integer>14400</integer>") {
 		t.Errorf("interval plist missing StartInterval 14400:\n%s", plistInt)
+	}
+}
+
+func TestHeadlessSyncUsesSavedSettingsAndLock(t *testing.T) {
+	tmp := t.TempDir()
+	p := rime.Paths{HomeDir: tmp, AppDir: filepath.Join(tmp, "app"), RimeDir: filepath.Join(tmp, "copy"), LogDir: filepath.Join(tmp, "logs")}
+	if err := RunHeadlessSync(context.Background(), p); err == nil || LoadAutoSyncStatus(p.AppDir).Success {
+		t.Fatal("empty settings accepted")
+	}
+	if _, err := rime.SaveSyncSettings(filepath.Join(p.RimeDir, "installation.yaml"), nil, filepath.Join(tmp, "sync"), "mac-A"); err != nil {
+		t.Fatal(err)
+	}
+	session, err := BeginSync(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = RunHeadlessSync(context.Background(), p)
+	session.Close()
+	if err == nil {
+		t.Fatal("overlapping sync accepted")
+	}
+	if err := RunHeadlessSync(context.Background(), p); err != nil {
+		t.Fatal(err)
+	}
+	// A fixture directory must reach RunSync's test-mode guard, never a real Squirrel.
+	if got := LoadAutoSyncStatus(p.AppDir); got.Outcome != rime.SyncNoChange || !strings.Contains(got.Message, "测试目录") {
+		t.Fatalf("unexpected status %+v", got)
+	}
+}
+
+func TestRemoteSessionIsolatesTargets(t *testing.T) {
+	p := rime.Paths{HomeDir: t.TempDir(), AppDir: t.TempDir(), RimeDir: t.TempDir(), LogDir: t.TempDir()}
+	session, err := BeginSync(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer session.Close()
+	cfg := Config{Type: BackendS3, S3Endpoint: "example.invalid", S3Bucket: "one", S3Prefix: "sync"}
+	creds := Credentials{S3AccessKey: "account-A"}
+	dir1 := RemoteStagingDir(p.AppDir, cfg, creds)
+	if dir1 == RemoteStagingDir(p.AppDir, cfg, Credentials{S3AccessKey: "account-B"}) {
+		t.Fatal("accounts share state")
+	}
+	cfg.S3Bucket = "two"
+	dir2 := RemoteStagingDir(p.AppDir, cfg, creds)
+	if dir1 == dir2 {
+		t.Fatal("buckets share state")
+	}
+	// Exercise the full merge pipeline with two independent in-memory WebDAV servers.
+	dav := Config{Type: BackendWebDAV, WebDAVURL: "http://mock.dav.local/dav"}
+	account := Credentials{WebDAVUser: "user", WebDAVPass: "pass"}
+	dir1 = RemoteStagingDir(p.AppDir, dav, account)
+	dav.WebDAVURL = "http://another.dav.local/dav"
+	dir2 = RemoteStagingDir(p.AppDir, dav, account)
+	if dir1 == dir2 {
+		t.Fatal("servers share state")
+	}
+	for _, dir := range []string{dir1, dir2} {
+		rt, _, files := newMockWebDAVTransport(t, "user", "pass")
+		if dir == dir1 {
+			dav.WebDAVURL = "http://mock.dav.local/dav"
+		} else {
+			dav.WebDAVURL = "http://another.dav.local/dav"
+		}
+		client, err := NewWebDAVClient(dav, account)
+		if err != nil {
+			t.Fatal(err)
+		}
+		client.http = &http.Client{Transport: rt}
+		if dir == dir1 {
+			files["/dav/mac-B/default.custom.yaml"] = []byte("patch: {}")
+		}
+		opts := rime.SyncOptions{SyncDir: dir, InstallationID: "mac-A", PollTimeout: 200 * time.Millisecond, SyncFunc: func(context.Context) error {
+			_, err := os.Stat(filepath.Join(dir, "mac-B", "default.custom.yaml"))
+			if dir == dir1 && err != nil {
+				t.Fatalf("first target missing device: %v", err)
+			}
+			if dir == dir2 && !os.IsNotExist(err) {
+				t.Fatal("stale device from target one")
+			}
+			device := filepath.Join(dir, "mac-A")
+			if err := os.MkdirAll(device, 0o755); err != nil {
+				return err
+			}
+			return os.WriteFile(filepath.Join(device, "dict.txt"), []byte("data"), 0o644)
+		}}
+		entry := HistoryEntry{}
+		res := session.runRemote(context.Background(), opts, client, &entry, nil, nil)
+		if entry.Pushed != 1 || len(entry.Files) != entry.Pulled+entry.Pushed || entry.Files[len(entry.Files)-1] != "↑ dict.txt" {
+			t.Fatalf("incomplete transfer history: %+v", entry)
+		}
+		if res.Outcome != rime.SyncSuccess || string(files["/dav/mac-A/dict.txt"]) != "data" {
+			t.Fatalf("sync result=%+v files=%v", res, files)
+		}
+	}
+}
+
+func TestHeadlessSyncRejectsDamagedConfig(t *testing.T) {
+	p := rime.Paths{HomeDir: t.TempDir(), AppDir: t.TempDir(), RimeDir: t.TempDir()}
+	if _, err := rime.SaveSyncSettings(filepath.Join(p.RimeDir, "installation.yaml"), nil, t.TempDir(), "mac-A"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(ConfigPath(p.AppDir), []byte("{"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := RunHeadlessSync(context.Background(), p); err == nil {
+		t.Fatal("invalid backend silently used local mode")
+	}
+	if st := LoadAutoSyncStatus(p.AppDir); st.Success || st.Outcome != rime.SyncFailed {
+		t.Fatalf("wrong failure status: %+v", st)
 	}
 }

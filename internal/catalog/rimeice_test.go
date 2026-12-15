@@ -2,9 +2,12 @@ package catalog
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -116,10 +119,18 @@ func TestRimeIceUpdatePlanPropertyAndFullUpgradeRollback(t *testing.T) {
 		t.Errorf("plan2.Delete = %v, want [cn_dicts/old.dict.yaml]", plan2.Delete)
 	}
 
+	if !slices.Equal(plan2.Unchanged, []string{"rime_ice.schema.yaml"}) || !slices.Equal(plan2.Overwrite, []string{"cn_dicts/a.dict.yaml"}) {
+		t.Fatalf("unchanged=%v overwritten=%v", plan2.Unchanged, plan2.Overwrite)
+	}
 	// Apply v2
 	rep2, err := ApplyUpdatePlan(paths, plan2, nil)
 	if err != nil {
 		t.Fatalf("ApplyUpdatePlan v2 failed: %v", err)
+	}
+	data, err := os.ReadFile(paths.ManifestPath())
+	var manifest rime.AppManifest
+	if err != nil || json.Unmarshal(data, &manifest) != nil || manifest.Files["rime_ice.schema.yaml"] == "" {
+		t.Fatalf("unchanged file missing in manifest: %v", err)
 	}
 	if rep2.Deleted != 1 || rep2.SnapshotID == "" {
 		t.Errorf("rep2 = %+v, want Deleted=1 and non-empty SnapshotID", rep2)
@@ -145,6 +156,9 @@ func TestRimeIceUpdatePlanPropertyAndFullUpgradeRollback(t *testing.T) {
 	assertFileContent(t, filepath.Join(paths.RimeDir, "cn_dicts", "old.dict.yaml"), "dict-old-v1\n")
 	assertFileContent(t, filepath.Join(paths.RimeDir, "default.custom.yaml"), origPatch)
 
+	if _, err := os.Stat(filepath.Join(paths.RimeDir, "cn_dicts", "new.dict.yaml")); !os.IsNotExist(err) {
+		t.Errorf("v2 addition should be removed, got %v", err)
+	}
 	// 4. Simulate failed download (invalid repo URL) -> RIME_DIR has zero changes
 	_, err = StageAndPlan(context.Background(), paths, Source{ID: "rime-ice", RepoURL: filepath.Join(tmp, "nonexistent-repo")}, nil)
 	if err == nil {
@@ -184,4 +198,58 @@ func assertFileContent(t *testing.T, path, want string) {
 	if string(got) != want {
 		t.Errorf("%s mismatch:\ngot:  %q\nwant: %q", path, string(got), want)
 	}
+}
+
+func TestPreserveLocalConflictsAndEditedAdditions(t *testing.T) {
+	p := rime.Paths{RimeDir: t.TempDir(), AppDir: t.TempDir()}
+	staging := t.TempDir()
+	for _, rel := range []string{"mine.dict.yaml", "changed.yaml", "removed.yaml"} {
+		writeFile(t, filepath.Join(p.RimeDir, rel), "local edits")
+	}
+	for _, rel := range []string{"mine.dict.yaml", "changed.yaml", "new.yaml", "other.yaml"} {
+		writeFile(t, filepath.Join(staging, rel), "upstream")
+	}
+	plan, err := BuildUpdatePlan(p.RimeDir, staging, map[string]string{"changed.yaml": "old", "removed.yaml": "old"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"changed.yaml", "mine.dict.yaml", "removed.yaml"}
+	if !slices.Equal(plan.Conflicts, want) || len(plan.Delete)+len(plan.Overwrite) != 0 {
+		t.Fatalf("plan=%+v", plan)
+	}
+	report, err := ApplyUpdatePlan(p, plan, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range want {
+		assertFileContent(t, filepath.Join(p.RimeDir, name), "local edits")
+		if _, ok := plan.hashes[name]; ok {
+			t.Errorf("took ownership of %s", name)
+		}
+	}
+	writeFile(t, filepath.Join(p.RimeDir, "new.yaml"), "my changes")
+	if _, err := snapshot.Restore(p, report.SnapshotID, snapshot.RestoreOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	assertFileContent(t, filepath.Join(p.RimeDir, "new.yaml"), "my changes")
+	for _, name := range []string{filepath.Join(p.RimeDir, "other.yaml"), p.ManifestPath()} {
+		if _, err := os.Stat(name); !os.IsNotExist(err) {
+			t.Errorf("%s still exists after first-install rollback", name)
+		}
+	}
+}
+
+func TestUpdateRejectsChangeAfterReview(t *testing.T) {
+	p := rime.Paths{RimeDir: t.TempDir(), AppDir: t.TempDir()}
+	staging := t.TempDir()
+	writeFile(t, filepath.Join(staging, "example.yaml"), "upstream")
+	plan, err := BuildUpdatePlan(p.RimeDir, staging, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, filepath.Join(p.RimeDir, "example.yaml"), "new local file")
+	if _, err := ApplyUpdatePlan(p, plan, nil); !errors.Is(err, rime.ErrExternalModified) {
+		t.Fatalf("expected conflict, got %v", err)
+	}
+	assertFileContent(t, filepath.Join(p.RimeDir, "example.yaml"), "new local file")
 }

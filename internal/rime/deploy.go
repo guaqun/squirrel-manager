@@ -2,8 +2,6 @@ package rime
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -11,7 +9,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
-	"sort"
+	"slices"
 	"strings"
 	"time"
 
@@ -89,7 +87,8 @@ func Deploy(ctx context.Context, paths Paths, opts DeployOptions, onLine func(st
 
 	buildDir := filepath.Join(paths.RimeDir, "build")
 	userYAMLPath := filepath.Join(paths.RimeDir, "user.yaml")
-	beforeBuild := snapshotBuildFiles(buildDir)
+	var copier FileCopier
+	beforeBuild := snapshotBuildFiles(buildDir, &copier)
 	beforeLastBuild := readUserLastBuildTime(userYAMLPath)
 	beforeLogs := snapshotLogOffsets(paths.LogDir)
 
@@ -206,7 +205,7 @@ func Deploy(ctx context.Context, paths Paths, opts DeployOptions, onLine func(st
 		}
 
 		// 2. Check build/*.yaml + build/*.bin changes, or user.yaml var/last_build_time advancing
-		afterBuild := snapshotBuildFiles(buildDir)
+		afterBuild := snapshotBuildFiles(buildDir, &copier)
 		afterLastBuild := readUserLastBuildTime(userYAMLPath)
 		lastBuildAdvanced := afterLastBuild > 0 && afterLastBuild != beforeLastBuild
 		if buildSnapshotChanged(beforeBuild, afterBuild) || lastBuildAdvanced {
@@ -272,7 +271,7 @@ func Deploy(ctx context.Context, paths Paths, opts DeployOptions, onLine func(st
 	}
 }
 
-func snapshotBuildFiles(buildDir string) map[string]buildFileState {
+func snapshotBuildFiles(buildDir string, copier *FileCopier) map[string]buildFileState {
 	out := map[string]buildFileState{}
 	entries, err := os.ReadDir(buildDir)
 	if err != nil {
@@ -299,10 +298,7 @@ func snapshotBuildFiles(buildDir string) map[string]buildFileState {
 		}
 		// Only hash .yaml files; .bin dictionary binaries can be tens of MBs.
 		if isYAML {
-			if data, rerr := os.ReadFile(full); rerr == nil {
-				sum := sha256.Sum256(data)
-				st.SHA256 = hex.EncodeToString(sum[:])
-			}
+			_, st.SHA256, _ = copier.Digest(full)
 		}
 		out[e.Name()] = st
 	}
@@ -441,39 +437,64 @@ func ReadSquirrelLogTail(logDir, homeDir string, maxLines int) (content string, 
 	if err != nil {
 		return "", "", err
 	}
-	type logFile struct {
-		path  string
-		mtime time.Time
-	}
-	var candidates []logFile
+	var chosen string
+	var newest time.Time
 	for _, e := range entries {
 		if e.IsDir() || !isSquirrelLogFile(e.Name()) {
 			continue
 		}
-		if info, ierr := e.Info(); ierr == nil {
-			candidates = append(candidates, logFile{
-				path:  filepath.Join(logDir, e.Name()),
-				mtime: info.ModTime(),
-			})
+		if info, err := e.Info(); err == nil && (chosen == "" || info.ModTime().After(newest)) {
+			chosen = filepath.Join(logDir, e.Name())
+			newest = info.ModTime()
 		}
 	}
-	if len(candidates) == 0 {
+	if chosen == "" {
 		return "", "", os.ErrNotExist
 	}
-	sort.Slice(candidates, func(i, j int) bool {
-		return candidates[i].mtime.After(candidates[j].mtime)
-	})
-
-	chosen := candidates[0].path
-	data, err := os.ReadFile(chosen)
+	file, err := os.Open(chosen)
 	if err != nil {
 		return "", chosen, err
 	}
-	lines := strings.Split(strings.TrimRight(string(data), "\n"), "\n")
-	if len(lines) > maxLines {
-		lines = lines[len(lines)-maxLines:]
+	defer file.Close()
+	end, err := file.Seek(0, io.SeekEnd)
+	if err != nil {
+		return "", chosen, err
 	}
-	text := strings.Join(lines, "\n")
+	// Scan backwards, skipping trailing LF characters as before. Keep no
+	// reference to the rest of a long-running Squirrel process's log.
+	var buf [8192]byte
+	var chunks []string
+	started := false
+	for end > 0 {
+		n := min(end, int64(len(buf)))
+		end -= n
+		if _, err := file.ReadAt(buf[:n], end); err != nil {
+			return "", chosen, err
+		}
+		part := buf[:n]
+		if !started {
+			for len(part) > 0 && part[len(part)-1] == '\n' {
+				part = part[:len(part)-1]
+			}
+			if len(part) == 0 {
+				continue
+			}
+			started = true
+		}
+		for i := len(part) - 1; i >= 0; i-- {
+			if part[i] == '\n' {
+				maxLines--
+				if maxLines == 0 {
+					part = part[i+1:]
+					end = 0
+					break
+				}
+			}
+		}
+		chunks = append(chunks, string(part))
+	}
+	slices.Reverse(chunks)
+	text := strings.Join(chunks, "")
 	if homeDir != "" {
 		text = strings.ReplaceAll(text, homeDir, "~")
 	}

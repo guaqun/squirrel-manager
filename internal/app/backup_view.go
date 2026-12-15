@@ -45,6 +45,7 @@ func backupView(st *State) {
 						ui.Text("个人词频自动双向合并，配置单向备份").Style(mutedText)
 					})
 
+					ui.Button("同步历史").Style(compactBtn).OnClick(func() { st.showSyncHistory(c) })
 					if !snap.Sync.Configured {
 						ui.PrimaryButton("启用同步").
 							Tooltip("一键完成：保存配置 → 自动快照 → 写入 installation.yaml → 首次同步并验证").
@@ -223,6 +224,22 @@ func backupView(st *State) {
 				})
 			})
 
+			ui.Text(func() string {
+				snaps, keep := st.Snapshots.Get(), st.SnapshotKeepCount.Get()
+				var total, reclaim int64
+				for i, sp := range snaps {
+					total += sp.TotalBytes
+					if i >= keep {
+						reclaim += sp.TotalBytes
+					}
+				}
+				text := fmt.Sprintf("共 %d 份 · 备份文件总大小 %s", len(snaps), doctor.FormatBytes(total))
+				if len(snaps) > keep {
+					text += fmt.Sprintf(" · 可清理 %d 份（约 %s）", len(snaps)-keep, doctor.FormatBytes(reclaim))
+				}
+				return text
+			}).Style(mutedText)
+
 			// Retention policy row
 			ui.Row().Style(subRowStyle).Children(func() {
 				ui.Text("自动清理旧快照").Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted))
@@ -238,7 +255,7 @@ func backupView(st *State) {
 							st.SnapshotKeepCount.Set(v + 1)
 						}
 					})
-					ui.Button("立即清理").Style(compactBtn).OnClick(func() {
+					ui.Button("立即清理").Style(compactBtn).Disabled(func() bool { return st.IsBusy() || len(st.Snapshots.Get()) <= st.SnapshotKeepCount.Get() }).OnClick(func() {
 						st.PruneSnapshots(c)
 					})
 				})
@@ -276,12 +293,12 @@ func backupView(st *State) {
 
 							ui.Row().Style(s.Align(s.Center), s.Gap(6)).Children(func() {
 								ui.Button("详情").Style(compactBtn).OnClick(func() {
-									st.ViewingSnapshot.Set(sp)
-									st.SnapshotDetailOpen.Set(true)
+									st.openSnapshotDetails(c, sp.ID)
 								})
-								ui.Button("恢复").Tooltip("恢复到此快照（恢复前自动备份当前配置）").Style(compactBtn).Disabled(st.IsBusy).OnClick(func() {
+								ui.Button("对比与恢复").Tooltip("对比当前配置或其他快照，确认后恢复").Style(compactBtn).Disabled(st.IsBusy).OnClick(func() {
 									st.PendingRestoreSnap.Set(sp)
 									st.RestoreIncludeUserDB.Set(false)
+									st.compareSnapshot(c, snapshot.Info{})
 									st.ConfirmRestoreSnapshot.Set(true)
 								})
 								ui.Button("删除").Style(compactBtn, s.TextColor(s.Palette.Danger)).Disabled(st.IsBusy).OnClick(func() {
@@ -399,6 +416,11 @@ func renderSyncBackendForm(st *State, c *ui.Context, mode int, markDirtyOnChange
 func backupDialogs(st *State) {
 	c := ui.Current()
 
+	ui.Watch(st.SnapshotDetailOpen.Get, func(open, _ bool) {
+		if !open {
+			st.ViewingSnapshot.Set(snapshot.Info{})
+		}
+	})
 	// Snapshot detail & exclusion audit dialog
 	ui.Dialog(st.SnapshotDetailOpen, func(panel ui.Element) {
 		panel.Label("快照详情").Style(s.Width(600), s.MaxHeight(520), s.Padding(20), s.Gap(12), s.Radius(12))
@@ -412,25 +434,25 @@ func backupDialogs(st *State) {
 			})
 			ui.Text(fmt.Sprintf("原因：%s · 包含 %d 个文件（%s）· 排除 %d 项", sp.Reason, sp.FileCount, doctor.FormatBytes(sp.TotalBytes), len(sp.Excluded))).Style(mutedText)
 
-			ui.ScrollView().Style(s.Width(s.Fill), s.Height(340), s.Gap(8)).Children(func() {
-				if len(sp.Excluded) > 0 {
-					ui.Text("已排除项（未纳入本快照）").Style(sectionHeading)
-					for _, ex := range sp.Excluded {
-						ui.Row().Style(subRowStyle).Children(func() {
-							ui.Text(ex.RelPath).Style(monoText)
-							ui.Text(ex.Reason).Style(mutedText)
-						})
-					}
-				}
-
-				ui.Text(fmt.Sprintf("已备份文件（共 %d 个）", len(sp.Files))).Style(sectionHeading)
-				for _, f := range sp.Files {
+			height := 340
+			if len(sp.Excluded) > 0 {
+				ui.Text("已排除项（未纳入本快照）").Style(sectionHeading)
+				h := min(120, len(sp.Excluded)*40)
+				height -= h + 40
+				ui.List(sp.Excluded, func(ex snapshot.ExcludedEntry) string { return ex.RelPath }, func(ex snapshot.ExcludedEntry, _ ui.ListRow) {
 					ui.Row().Style(subRowStyle).Children(func() {
-						ui.Text(f.RelPath).Style(monoText, s.Grow(1), s.SingleLine(true))
-						ui.Text(doctor.FormatBytes(f.Size)).Style(mutedText)
+						ui.Text(ex.RelPath).Style(monoText, s.Grow(1), s.MinWidth(0), s.SingleLine(true)).Tooltip(ex.RelPath)
+						ui.Text(ex.Reason).Style(mutedText, s.SingleLine(true)).Tooltip(ex.Reason)
 					})
-				}
-			})
+				}).RowHeight(40).Style(s.Width(s.Fill), s.Height(h))
+			}
+			ui.Text(fmt.Sprintf("已备份文件（共 %d 个）", len(sp.Files))).Style(sectionHeading)
+			ui.List(sp.Files, func(f snapshot.FileEntry) string { return f.RelPath }, func(f snapshot.FileEntry, _ ui.ListRow) {
+				ui.Row().Style(subRowStyle).Children(func() {
+					ui.Text(f.RelPath).Style(monoText, s.Grow(1), s.MinWidth(0), s.SingleLine(true)).Tooltip(f.RelPath)
+					ui.Text(doctor.FormatBytes(f.Size)).Style(mutedText)
+				})
+			}).RowHeight(40).Style(s.Width(s.Fill), s.Height(height))
 		})
 	})
 
@@ -452,34 +474,8 @@ func backupDialogs(st *State) {
 		},
 	)
 
-	ui.Dialog(st.ConfirmRestoreSnapshot, func(panel ui.Element) {
-		panel.Label("恢复快照").Style(s.Width(500), s.Padding(20), s.Gap(12), s.Radius(12))
-		ui.Dynamic(func() {
-			sp := st.PendingRestoreSnap.Get()
-			ui.Text("确认恢复快照？").Style(s.FontSize(16), s.FontWeight(s.Semibold))
-			ui.Text(fmt.Sprintf("快照：%s（%s · %d 个文件）。恢复前会自动创建一份当前状态的快照，恢复后自动重新部署并验证。", sp.ID, sp.Reason, sp.FileCount)).Style(mutedText)
-
-			if sp.IncludesUserDB {
-				ui.Row().Style(subRowStyle).Children(func() {
-					ui.Column().Style(s.Gap(2), s.Grow(1)).Children(func() {
-						ui.Text("同时恢复用户词库 (*.userdb)").Style(s.FontSize(13), s.FontWeight(s.Medium))
-						ui.Text("恢复 *.userdb 要求鼠须管未运行（需先切到其他输入法并在终端执行 Squirrel --quit）。").Style(mutedText)
-					})
-					ui.Switch(st.RestoreIncludeUserDB, "")
-				})
-			}
-
-			ui.Row().Style(s.Width(s.Fill), s.Justify(s.End), s.Gap(8)).Children(func() {
-				ui.Button("取消").Style(compactBtn).OnClick(func() {
-					st.ConfirmRestoreSnapshot.Set(false)
-				})
-				ui.PrimaryButton("确认恢复并部署").Style(compactBtn).OnClick(func() {
-					st.ConfirmRestoreSnapshot.Set(false)
-					st.RestoreSnapshotByID(c, sp.ID, st.RestoreIncludeUserDB.Peek())
-				})
-			})
-		})
-	})
+	snapshotReviewDialog(st)
+	syncHistoryDialog(st)
 
 	ui.AlertDialog(
 		st.ConfirmRestoreSyncDev,
@@ -583,10 +579,12 @@ func renderScheduledSyncRow(st *State, c *ui.Context) {
 					return
 				}
 				prefix := "上次定时同步：" + autoSt.LastRunAt.Format("2006-01-02 15:04") + " · "
-				if autoSt.Success {
-					ui.Text(prefix + autoSt.Message).Style(s.FontSize(11), s.TextColor(successFg))
+				if autoSt.Outcome == rime.SyncNoChange {
+					ui.Text(prefix+autoSt.Message).Style(s.FontSize(11), s.TextColor(warnFg))
+				} else if autoSt.Success {
+					ui.Text(prefix+autoSt.Message).Style(s.FontSize(11), s.TextColor(successFg))
 				} else {
-					ui.Text(prefix + autoSt.Message).Style(s.FontSize(11), s.TextColor(dangerFg))
+					ui.Text(prefix+autoSt.Message).Style(s.FontSize(11), s.TextColor(dangerFg))
 				}
 			})
 		})

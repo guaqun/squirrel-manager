@@ -2,6 +2,7 @@ package rime
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -198,12 +199,13 @@ func Detect(ctx context.Context, paths Paths) EnvironmentSnapshot {
 	}
 
 	// 5. Custom YAMLs syntax + structure validation (*.custom.yaml)
-	snap.CustomYAMLs = validateCustomYAMLs(paths.RimeDir)
+	entries, _ := os.ReadDir(paths.RimeDir)
+	snap.CustomYAMLs = validateCustomYAMLs(paths.RimeDir, entries)
 
 	// 6. Schemas & active schema (base from default.yaml, overridden by default.custom.yaml)
 	enabledOrder := readEnabledSchemas(paths.RimeDir)
 	currentID := readPreviouslySelectedSchema(filepath.Join(paths.RimeDir, "user.yaml"))
-	snap.Schemas = scanSchemas(paths.RimeDir, enabledOrder, currentID)
+	snap.Schemas = scanSchemas(paths.RimeDir, entries, enabledOrder, currentID)
 
 	if currentID == "" {
 		// Fall back ONLY to the first enabled schema; never guess alphabetically.
@@ -227,19 +229,20 @@ func Detect(ctx context.Context, paths Paths) EnvironmentSnapshot {
 	}
 
 	// 7. Rime-ice status (installed strictly by rime_ice.schema.yaml; manifest & git provide version metadata)
-	snap.RimeIce = detectRimeIce(ctx, paths, snap.HasGit)
+	var latestResource time.Time
+	snap.RimeIce = detectRimeIce(ctx, paths, snap.HasGit, &latestResource)
 
 	// 8. Deploy status (max build/*.yaml mtime vs all config + dict/script mtimes)
-	snap.Deploy = detectDeployStatus(paths.RimeDir)
+	snap.Deploy = detectDeployStatus(paths.RimeDir, entries, latestResource)
 
 	// 9. Sync status (installation.yaml with ~ expansion and strict installation_id check)
-	snap.Sync = detectSyncStatus(paths.RimeDir, paths.HomeDir)
+	snap.Sync = DetectSyncStatus(paths)
 
 	// 10. Custom phrase count (with path traversal guard and large scanner buffer)
 	snap.Phrases = detectPhrases(paths.RimeDir, snap.CurrentSchemaID)
 
 	// 11. UserDB stats (*.userdb/)
-	snap.UserDB = detectUserDB(paths.RimeDir)
+	snap.UserDB = detectUserDB(paths.RimeDir, entries)
 
 	// 12. trash/ residue
 	snap.Trash = detectTrash(paths.RimeDir)
@@ -249,11 +252,8 @@ func Detect(ctx context.Context, paths Paths) EnvironmentSnapshot {
 
 var yamlLineRe = regexp.MustCompile(`line (\d+)`)
 
-func validateCustomYAMLs(rimeDir string) []CustomYAMLStatus {
-	entries, err := os.ReadDir(rimeDir)
-	if err != nil {
-		return nil
-	}
+func validateCustomYAMLs(rimeDir string, entries []os.DirEntry) []CustomYAMLStatus {
+
 	var out []CustomYAMLStatus
 	for _, e := range entries {
 		name := e.Name()
@@ -437,11 +437,8 @@ func readPreviouslySelectedSchema(userYAMLPath string) string {
 	return strings.TrimSpace(raw.Var.PreviouslySelectedSchema)
 }
 
-func scanSchemas(rimeDir string, enabledOrder []string, currentID string) []SchemaInfo {
-	entries, err := os.ReadDir(rimeDir)
-	if err != nil {
-		return nil
-	}
+func scanSchemas(rimeDir string, entries []os.DirEntry, enabledOrder []string, currentID string) []SchemaInfo {
+
 	enabledIndex := map[string]int{}
 	for i, id := range enabledOrder {
 		enabledIndex[id] = i
@@ -501,7 +498,7 @@ func parseSchemaHeader(path string) (string, string) {
 	return strings.TrimSpace(raw.Schema.SchemaID), strings.TrimSpace(raw.Schema.Name)
 }
 
-func detectRimeIce(ctx context.Context, paths Paths, hasGit bool) RimeIceStatus {
+func detectRimeIce(ctx context.Context, paths Paths, hasGit bool, latest *time.Time) RimeIceStatus {
 	st := RimeIceStatus{}
 
 	// Installed strictly requires rime_ice.schema.yaml to exist (manifest alone never counts).
@@ -511,7 +508,7 @@ func detectRimeIce(ctx context.Context, paths Paths, hasGit bool) RimeIceStatus 
 
 	// Read app-managed manifest for version metadata only.
 	if data, err := os.ReadFile(paths.ManifestPath()); err == nil {
-		var m AppManifest
+		var m struct{ Commit, Date string }
 		if json.Unmarshal(data, &m) == nil && m.Commit != "" {
 			st.ManagedByApp = true
 			st.Commit = m.Commit
@@ -529,10 +526,10 @@ func detectRimeIce(ctx context.Context, paths Paths, hasGit bool) RimeIceStatus 
 	}
 
 	// Compute dict/script folder stats
-	st.DictStats.CNDictFiles, st.DictStats.CNDictBytes = dirStats(filepath.Join(paths.RimeDir, "cn_dicts"))
-	st.DictStats.ENDictFiles, st.DictStats.ENDictBytes = dirStats(filepath.Join(paths.RimeDir, "en_dicts"))
-	st.DictStats.OpenCCFiles, st.DictStats.OpenCCBytes = dirStats(filepath.Join(paths.RimeDir, "opencc"))
-	st.DictStats.LuaFiles, st.DictStats.LuaBytes = dirStats(filepath.Join(paths.RimeDir, "lua"))
+	st.DictStats.CNDictFiles, st.DictStats.CNDictBytes = dirStats(filepath.Join(paths.RimeDir, "cn_dicts"), latest)
+	st.DictStats.ENDictFiles, st.DictStats.ENDictBytes = dirStats(filepath.Join(paths.RimeDir, "en_dicts"), latest)
+	st.DictStats.OpenCCFiles, st.DictStats.OpenCCBytes = dirStats(filepath.Join(paths.RimeDir, "opencc"), latest)
+	st.DictStats.LuaFiles, st.DictStats.LuaBytes = dirStats(filepath.Join(paths.RimeDir, "lua"), latest)
 
 	return st
 }
@@ -610,23 +607,31 @@ func readGitHead(ctx context.Context, repoDir string) (string, string, error) {
 	return fields[0], "", nil
 }
 
-func dirStats(dir string) (int, int64) {
+func dirStats(dir string, latest *time.Time) (int, int64) {
 	var files int
 	var total int64
-	_ = filepath.WalkDir(dir, func(_ string, d fs.DirEntry, err error) error {
+	_ = filepath.WalkDir(dir, func(path string, d fs.DirEntry, err error) error {
 		if err != nil || d.IsDir() {
 			return nil
 		}
 		if info, ierr := d.Info(); ierr == nil {
 			files++
 			total += info.Size()
+			if latest != nil {
+				if d.Type()&os.ModeSymlink != 0 {
+					info, ierr = os.Stat(path)
+				}
+				if ierr == nil && info.ModTime().After(*latest) {
+					*latest = info.ModTime()
+				}
+			}
 		}
 		return nil
 	})
 	return files, total
 }
 
-func detectDeployStatus(rimeDir string) DeployCheckStatus {
+func detectDeployStatus(rimeDir string, entries []os.DirEntry, latestCfg time.Time) DeployCheckStatus {
 	buildDir := filepath.Join(rimeDir, "build")
 	bInfo, err := os.Stat(buildDir)
 	if err != nil || !bInfo.IsDir() {
@@ -660,46 +665,28 @@ func detectDeployStatus(rimeDir string) DeployCheckStatus {
 	}
 
 	// Find newest config/dict/script file mtime in RIME_DIR
-	var latestCfg time.Time
 	updateLatest := func(t time.Time) {
 		if t.After(latestCfg) {
 			latestCfg = t
 		}
 	}
 
-	if entries, rerr := os.ReadDir(rimeDir); rerr == nil {
-		for _, e := range entries {
-			if e.IsDir() {
-				continue
-			}
-			lower := strings.ToLower(e.Name())
-			if strings.HasSuffix(lower, ".custom.yaml") ||
-				strings.HasSuffix(lower, ".schema.yaml") ||
-				strings.HasSuffix(lower, ".dict.yaml") ||
-				(strings.HasPrefix(lower, "custom_phrase") && strings.HasSuffix(lower, ".txt")) ||
-				lower == "default.yaml" ||
-				lower == "squirrel.yaml" {
-				if info, serr := os.Stat(filepath.Join(rimeDir, e.Name())); serr == nil {
-					updateLatest(info.ModTime())
-				}
+	for _, e := range entries {
+		if e.IsDir() {
+			continue
+		}
+		lower := strings.ToLower(e.Name())
+		if strings.HasSuffix(lower, ".custom.yaml") ||
+			strings.HasSuffix(lower, ".schema.yaml") ||
+			strings.HasSuffix(lower, ".dict.yaml") ||
+			(strings.HasPrefix(lower, "custom_phrase") && strings.HasSuffix(lower, ".txt")) ||
+			lower == "default.yaml" ||
+			lower == "squirrel.yaml" {
+			if info, serr := os.Stat(filepath.Join(rimeDir, e.Name())); serr == nil {
+				updateLatest(info.ModTime())
 			}
 		}
 	}
-
-	// Also include upstream dict/script subdirectories so dict/lua/opencc updates mark pending deploy.
-	for _, sub := range []string{"cn_dicts", "en_dicts", "lua", "opencc"} {
-		subDir := filepath.Join(rimeDir, sub)
-		_ = filepath.WalkDir(subDir, func(p string, d fs.DirEntry, werr error) error {
-			if werr != nil || d.IsDir() {
-				return nil
-			}
-			if info, serr := os.Stat(p); serr == nil {
-				updateLatest(info.ModTime())
-			}
-			return nil
-		})
-	}
-
 	// Allow 1-second tolerance for filesystem timestamp granularity
 	if !latestCfg.IsZero() && latestCfg.After(latestBuild.Add(time.Second)) {
 		return DeployCheckStatus{
@@ -720,7 +707,9 @@ func detectDeployStatus(rimeDir string) DeployCheckStatus {
 	}
 }
 
-func detectSyncStatus(rimeDir, homeDir string) SyncStatus {
+// DetectSyncStatus reads installation.yaml without scanning schemes, dictionaries or input sources.
+func DetectSyncStatus(paths Paths) SyncStatus {
+	rimeDir, homeDir := paths.RimeDir, paths.HomeDir
 	st := SyncStatus{}
 	data, err := os.ReadFile(filepath.Join(rimeDir, "installation.yaml"))
 	if err != nil {
@@ -743,7 +732,7 @@ func detectSyncStatus(rimeDir, homeDir string) SyncStatus {
 
 	// Require a non-empty installation_id and an existing <sync_dir>/<installation_id>/ directory
 	// before reporting HasSynced=true.
-	if st.InstallationID == "" {
+	if !ValidInstallationID(st.InstallationID) {
 		return st
 	}
 	targetDir := filepath.Join(st.SyncDir, st.InstallationID)
@@ -800,8 +789,8 @@ func detectPhrases(rimeDir, currentSchemaID string) PhraseStats {
 	sc := bufio.NewScanner(f)
 	sc.Buffer(make([]byte, 0, 64*1024), 1024*1024)
 	for sc.Scan() {
-		line := strings.TrimSpace(sc.Text())
-		if line == "" || strings.HasPrefix(line, "#") {
+		line := bytes.TrimSpace(sc.Bytes())
+		if len(line) == 0 || line[0] == '#' {
 			continue
 		}
 		st.Count++
@@ -849,19 +838,16 @@ func isSafeBasename(name string) bool {
 	return filepath.Base(name) == name
 }
 
-func detectUserDB(rimeDir string) UserDBStats {
+func detectUserDB(rimeDir string, entries []os.DirEntry) UserDBStats {
 	st := UserDBStats{}
-	entries, err := os.ReadDir(rimeDir)
-	if err != nil {
-		return st
-	}
+
 	for _, e := range entries {
 		if !e.IsDir() || !strings.HasSuffix(strings.ToLower(e.Name()), ".userdb") {
 			continue
 		}
 		st.Dirs = append(st.Dirs, e.Name())
 		st.Count++
-		_, size := dirStats(filepath.Join(rimeDir, e.Name()))
+		_, size := dirStats(filepath.Join(rimeDir, e.Name()), nil)
 		st.TotalBytes += size
 	}
 	sort.Strings(st.Dirs)

@@ -81,6 +81,20 @@ No prebuilt Windows / Linux packages yet, and those platforms are not verified o
   - Config snapshots (large dictionaries and unknown files over 2 MB excluded automatically, small `lua/` / `opencc/` scripts kept, with detail and exclusion lists) and full snapshots (including `*.userdb`, with consistency warnings and restore blocked while Squirrel is running).
   - Three sync methods: **local folder / local cloud drive** (auto-detects and recommends iCloud Drive, Nutstore, OneDrive, Dropbox, Syncthing), **S3** (native Go `minio-go`, compatible with R2 / OSS / COS / MinIO), **WebDAV** (standard HTTP `PROPFIND`/`MKCOL`/`GET`/`PUT`). S3/WebDAV credentials are stored in the macOS Keychain via the Security.framework native API — never in plaintext, never in process arguments.
 
+### Reviewing changes and sync history
+
+- **App rules → Configured** lists saved overrides. Choose Delete, verify the bundle ID and confirm. Only that app’s `ascii_mode` override is removed. Redeploy to apply the change. Presets remain available under Common apps.
+- Enable **Preview changes before saving** in Settings to review added and removed YAML lines for schemas, input settings, appearance and app rules. This is off by default. Cancel leaves the file untouched. Saving checks again for external edits.
+- **Backup & sync → Sync history** shows the last 50 manual and scheduled runs on this Mac. Each entry includes the outcome, duration, file counts and up to 20 file names. The local `sync-history.json` file excludes contents, credentials and full paths.
+- **Backup & sync → Compare and restore** previews changes to current files. Choose a second snapshot as the baseline to compare their file lists. Switch back to current files to confirm a restore. If those files change after preview, compare again.
+
+### Sync and rollback behavior
+
+- Manual sync and scheduled macOS sync share one pipeline and run one at a time. Test directory mode skips the live Squirrel merge and reports no change.
+- Saving S3 or WebDAV settings creates a separate staging directory and cache for each destination and account. Existing installations keep using their old staging directory until you save the settings again. Sync reuploads missing remote files belonging to this device.
+- Updates skip identical files and preserve local edits and differing unmanaged files with matching names. Review the conflict notice before applying an update.
+- Restore checks the size and SHA-256 of every selected file before writing. Restoring user dictionaries first creates a full snapshot of the current dictionaries. New update snapshots track added files so rollback can remove unchanged additions. Older snapshots lack this list and leave additions in place.
+
 ## Safety model (file classification)
 
 All configuration changes go to the patch layer only (`*.custom.yaml`, edited via `yaml.Node` tree with comments and unknown keys preserved, symlink-aware atomic replace, external-modification conflict detection). Upstream files are never rewritten directly:
@@ -122,16 +136,27 @@ SQUIRREL_MANAGER_RIME_DIR=/tmp/rime-copy go run .
 
 | Shortcut | Action |
 |---|---|
-| `Cmd + 1..6` | Switch Overview / Schemas & dictionaries / Input settings / My phrases / Appearance & keys / Backup & sync |
+| `Cmd + 1..7` | Switch Overview / Schemas & dictionaries / Input settings / My phrases / Appearance & keys / App rules / Backup & sync |
 | `Cmd + ,` | Settings (path copy, redacted log export, about) |
 | `Cmd + R` | Refresh local environment detection |
 | `Cmd + D` | Redeploy and verify |
 
 ## Development & testing
 
+The overview counts phrases. Opening the phrases page loads the full list. Leaving the page releases it unless an edit needs the original document for conflict checks. The backup page loads summaries and opens full manifests for details or comparisons. File notifications are coalesced, with a fallback check once a minute. If monitoring is unavailable, the app retries every five seconds.
+
 ```bash
 go test ./...
 go vet ./...
+go test -run '^$' -bench . -benchmem -benchtime=5x -count=3 ./internal/app
+```
+
+The app rules page loads icons near the viewport and caches up to 64 icons. Closing a window cancels page reads and preserves phrase drafts. During a backup, sync or deployment, the window hides until the operation finishes.
+
+On macOS, the following test opens and closes a test window 100 times with 50,000 phrases in a temporary directory, then idles for 65 seconds. It reports the Go heap after collection, goroutine count and CPU time of the test process. Native window compositing is outside its scope.
+
+```bash
+SQUIRREL_MANAGER_SOAK=1 go test -run '^TestWindowSoak$' -v -count=1 ./internal/app
 ```
 
 Manual acceptance checklist: [docs/MANUAL-TEST.md](docs/MANUAL-TEST.md). Verify update/rollback features on a copy of `~/Library/Rime` before touching the real directory.
@@ -145,7 +170,7 @@ squirrel-manager/
 ├── resources/icon.png      # app icon
 ├── docs/MANUAL-TEST.md     # manual acceptance checklist
 └── internal/
-    ├── app/                # MyGo Native UI layer (six pages + settings)
+    ├── app/                # MyGo Native UI layer (seven pages + settings)
     ├── rime/               # Rime dir detection, patch writing, deploy verification, sync config
     ├── catalog/            # rime-ice update check and safe upgrade
     ├── snapshot/           # snapshots and rollback

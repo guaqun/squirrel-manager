@@ -9,6 +9,8 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+
+	"squirrel-manager/internal/rime"
 )
 
 // LaunchAgentLabel is the macOS launchd job label for background scheduled sync.
@@ -73,9 +75,10 @@ func (c ScheduleConfig) Describe() string {
 
 // AutoSyncStatus records the latest background --sync-now execution outcome.
 type AutoSyncStatus struct {
-	LastRunAt time.Time `json:"last_run_at,omitempty"`
-	Success   bool      `json:"success"`
-	Message   string    `json:"message,omitempty"`
+	Outcome   rime.SyncOutcome `json:"outcome,omitempty"`
+	LastRunAt time.Time        `json:"last_run_at,omitempty"`
+	Success   bool             `json:"success"`
+	Message   string           `json:"message,omitempty"`
 }
 
 func LoadScheduleConfig(appDir string) ScheduleConfig {

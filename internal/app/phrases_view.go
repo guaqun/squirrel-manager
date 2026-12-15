@@ -11,17 +11,19 @@ import (
 	"squirrel-manager/internal/rime"
 )
 
-func filterPhrases(all []rime.PhraseEntry, query string) []rime.PhraseEntry {
+// Store indexes into the immutable entry slice so broad searches don't
+// duplicate every word, code and weight string header on each keystroke.
+func filterPhrases(all []rime.PhraseEntry, query string) []int {
 	q := strings.ToLower(strings.TrimSpace(query))
-	if q == "" {
-		return all
-	}
-	out := make([]rime.PhraseEntry, 0, len(all))
-	for _, e := range all {
-		if strings.Contains(strings.ToLower(e.Word), q) ||
-			strings.Contains(strings.ToLower(e.Code), q) ||
-			strings.Contains(e.Weight, q) {
-			out = append(out, e)
+	var out []int
+	for i, e := range all {
+		if q == "" || strings.Contains(e.Code, q) || strings.Contains(e.Word, q) ||
+			strings.Contains(e.Weight, q) || strings.Contains(strings.ToLower(e.Code), q) ||
+			strings.Contains(strings.ToLower(e.Word), q) {
+			if out == nil {
+				out = make([]int, 0, len(all)-i)
+			}
+			out = append(out, i)
 		}
 	}
 	return out
@@ -30,7 +32,8 @@ func filterPhrases(all []rime.PhraseEntry, query string) []rime.PhraseEntry {
 func phrasesView(st *State) {
 	c := ui.Current()
 
-	ui.ScrollView().Style(s.Width(s.Fill), s.Grow(1), s.Padding(16, 24, 24, 24), s.Gap(14)).Children(func() {
+	matches := ui.NewMemoFunc(func() []int { return filterPhrases(st.PhraseEntries.Get(), st.PhraseQuery.Get()) }, nil)
+	ui.Column().Style(s.Width(s.Fill), s.Grow(1), s.MinHeight(0), s.Padding(16, 24, 24, 24), s.Gap(14)).Children(func() {
 		// Read error warning if phrase file had scanner/read errors (P1-8)
 		ui.Show(func() bool { return st.Snapshot.Get().Phrases.ReadErr != "" }, func() {
 			ui.Row().Style(s.Width(s.Fill), s.Padding(10, 14), s.Radius(10), s.Background(warnBg), s.Align(s.Center), s.Gap(10)).Children(func() {
@@ -100,7 +103,7 @@ func phrasesView(st *State) {
 
 			ui.Row().Style(s.Align(s.Center), s.Gap(8)).Children(func() {
 				ui.Text(func() string {
-					return fmt.Sprintf("共 %d 条", len(filterPhrases(st.PhraseEntries.Get(), st.PhraseQuery.Get())))
+					return fmt.Sprintf("共 %d 条", len(matches.Get()))
 				}).Style(mutedText)
 
 				ui.Button("批量导入").Tooltip("批量粘贴多行短语并导入（支持 Tab 或空格分隔）").Style(compactBtn).OnClick(func() {
@@ -115,7 +118,7 @@ func phrasesView(st *State) {
 		})
 
 		// Phrase list card
-		ui.Column().Style(cardStyle).Children(func() {
+		ui.Column().Style(cardStyle, s.Grow(1), s.MinHeight(0)).Children(func() {
 			// Table header
 			ui.Row().Style(s.Width(s.Fill), s.Padding(0, 12, 6, 12), s.BorderWidth(0, 0, 1, 0), s.BorderColor(hairlineCol)).Children(func() {
 				ui.Text("词条").Style(sectionHeading, s.Grow(2))
@@ -125,43 +128,51 @@ func phrasesView(st *State) {
 			})
 
 			ui.Dynamic(func() {
-				list := filterPhrases(st.PhraseEntries.Get(), st.PhraseQuery.Get())
+				list := matches.Get()
 				hiLine := st.PhraseHighlightLine.Get()
 				if len(list) == 0 {
 					ui.Text("暂无匹配的自定义短语。可在上方直接添加，或点击「批量粘贴导入」。").Style(mutedText)
 					return
 				}
-				ui.Column().Style(s.Width(s.Fill), s.Gap(6)).Children(func() {
-					for _, item := range list {
-						e := item
-						rowStyle := subRowStyle
-						if e.LineIndex == hiLine {
-							rowStyle = s.Of(subRowStyle, s.Background(warnBg))
+				entries := st.PhraseEntries.Peek()
+				rows := ui.List(list, func(i int) int { return entries[i].LineIndex }, func(i int, _ ui.ListRow) {
+					e := entries[i]
+					rowStyle := subRowStyle
+					if e.LineIndex == hiLine {
+						rowStyle = s.Of(subRowStyle, s.Background(warnBg))
+					}
+					ui.Row().Style(rowStyle).Children(func() {
+						ui.Text(e.Word).Style(s.FontSize(13), s.FontWeight(s.Medium), s.Grow(2), s.SingleLine(true))
+						ui.Text(e.Code).Style(monoText, s.Grow(1), s.SingleLine(true))
+						wLabel := e.Weight
+						if wLabel == "" {
+							wLabel = "默认"
 						}
-						ui.Row().Style(rowStyle).Children(func() {
-							ui.Text(e.Word).Style(s.FontSize(13), s.FontWeight(s.Medium), s.Grow(2), s.SingleLine(true))
-							ui.Text(e.Code).Style(monoText, s.Grow(1), s.SingleLine(true))
-							wLabel := e.Weight
-							if wLabel == "" {
-								wLabel = "默认"
-							}
-							ui.Text(wLabel).Style(mutedText, s.Width(80))
-							ui.Row().Style(s.Align(s.Center), s.Gap(6), s.Width(110)).Children(func() {
-								ui.Button("编辑").Style(compactBtn).OnClick(func() {
-									st.PhraseEditingLine.Set(e.LineIndex)
-									st.PhraseFormWord.Set(e.Word)
-									st.PhraseFormCode.Set(e.Code)
-									st.PhraseFormWeight.Set(e.Weight)
-									st.PhraseHighlightLine.Set(-1)
-								})
-								ui.Button("删除").Style(compactBtn, s.TextColor(s.Palette.Danger)).OnClick(func() {
-									st.PendingDeletePhrase.Set(e)
-									st.ConfirmDeletePhrase.Set(true)
-								})
+						ui.Text(wLabel).Style(mutedText, s.Width(80))
+						ui.Row().Style(s.Align(s.Center), s.Gap(6), s.Width(110)).Children(func() {
+							ui.Button("编辑").Style(compactBtn).OnClick(func() {
+								st.PhraseEditingLine.Set(e.LineIndex)
+								st.PhraseFormWord.Set(e.Word)
+								st.PhraseFormCode.Set(e.Code)
+								st.PhraseFormWeight.Set(e.Weight)
+								st.PhraseHighlightLine.Set(-1)
+							})
+							ui.Button("删除").Style(compactBtn, s.TextColor(s.Palette.Danger)).OnClick(func() {
+								st.PendingDeletePhrase.Set(e)
+								st.ConfirmDeletePhrase.Set(true)
 							})
 						})
+					})
+				}).RowHeight(52).Style(s.Width(s.Fill), s.Grow(1), s.MinHeight(0))
+				if hiLine >= 0 {
+					for i, index := range list {
+						if entries[index].LineIndex == hiLine {
+							rows.ScrollTo(i, s.Center)
+							break
+						}
 					}
-				})
+				}
+
 			})
 		})
 

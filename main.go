@@ -53,6 +53,11 @@ func ensureMainWindow() *mygo.Window {
 	_ = win.SetIcon(appIcon)
 	sharedState.AttachWindow(win)
 	mainWin = win
+	win.OnClosed(func() {
+		if mainWin == win {
+			mainWin = nil
+		}
+	})
 	mygo.App.Focus()
 	return mainWin
 }
@@ -67,7 +72,7 @@ func main() {
 				fmt.Fprintf(os.Stderr, "[%s] auto-sync failed: %v\n", time.Now().Format(time.RFC3339), err)
 				os.Exit(1)
 			}
-			fmt.Printf("[%s] auto-sync succeeded\n", time.Now().Format(time.RFC3339))
+			fmt.Printf("[%s] auto-sync completed\n", time.Now().Format(time.RFC3339))
 			return
 		}
 	}

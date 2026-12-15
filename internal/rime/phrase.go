@@ -3,10 +3,14 @@ package rime
 import (
 	"bufio"
 	"bytes"
+	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -68,27 +72,31 @@ func ValidatePhrase(word, code, weight string) error {
 
 // LoadPhraseDoc reads custom_phrase*.txt while preserving all comments, blank lines, and line order.
 func LoadPhraseDoc(path string) (*PhraseDoc, error) {
-	fp, err := ReadFingerprint(path)
-	if err != nil {
+	return LoadPhraseDocContext(context.Background(), path)
+}
+
+func LoadPhraseDocContext(ctx context.Context, path string) (*PhraseDoc, error) {
+	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	doc := &PhraseDoc{
-		Path:        path,
-		LineEnding:  "\n",
-		Fingerprint: fp,
-	}
-	if !fp.Exists {
-		return doc, nil
-	}
-
+	doc := &PhraseDoc{Path: path, LineEnding: "\n"}
 	target, err := ResolveWriteTarget(path)
 	if err != nil {
 		return nil, err
 	}
 	rawBytes, err := os.ReadFile(target)
+	if os.IsNotExist(err) {
+		return doc, nil
+	}
 	if err != nil {
 		return nil, err
 	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	// Fingerprint exactly the bytes being edited, without reading the file twice.
+	doc.Fingerprint = FileFingerprint{Exists: true, SHA256: fmt.Sprintf("%x", sha256.Sum256(rawBytes))}
+	doc.Lines = make([]PhraseLine, 0, bytes.Count(rawBytes, []byte("\n"))+1)
 	if bytes.Contains(rawBytes, []byte("\r\n")) {
 		doc.LineEnding = "\r\n"
 	}
@@ -96,6 +104,9 @@ func LoadPhraseDoc(path string) (*PhraseDoc, error) {
 	sc := bufio.NewScanner(bytes.NewReader(rawBytes))
 	sc.Buffer(make([]byte, 0, 64*1024), 1024*1024)
 	for sc.Scan() {
+		if len(doc.Lines)%512 == 0 && ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
 		raw := strings.TrimRight(sc.Text(), "\r")
 		trimmed := strings.TrimSpace(raw)
 		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
@@ -123,18 +134,13 @@ func LoadPhraseDoc(path string) (*PhraseDoc, error) {
 }
 
 func parsePhraseLine(raw string) (word, code, weight, extra string, ok bool) {
-	parts := strings.Split(raw, "\t")
-	if len(parts) < 2 {
+	word, rest, ok := strings.Cut(raw, "\t")
+	if !ok {
 		return "", "", "", "", false
 	}
-	word = strings.TrimSpace(parts[0])
-	code = strings.TrimSpace(parts[1])
-	if len(parts) >= 3 {
-		weight = strings.TrimSpace(parts[2])
-	}
-	if len(parts) >= 4 {
-		extra = strings.Join(parts[3:], "\t")
-	}
+	code, rest, _ = strings.Cut(rest, "\t")
+	weight, extra, _ = strings.Cut(rest, "\t")
+	word, code, weight = strings.TrimSpace(word), strings.TrimSpace(code), strings.TrimSpace(weight)
 	if word == "" || code == "" {
 		return "", "", "", "", false
 	}
@@ -143,7 +149,7 @@ func parsePhraseLine(raw string) (word, code, weight, extra string, ok bool) {
 
 // Entries returns all parsed phrase entries with their underlying line indices.
 func (d *PhraseDoc) Entries() []PhraseEntry {
-	var out []PhraseEntry
+	out := make([]PhraseEntry, 0, len(d.Lines))
 	for i, l := range d.Lines {
 		if l.IsEntry {
 			out = append(out, PhraseEntry{
@@ -194,6 +200,35 @@ func (d *PhraseDoc) AddEntry(word, code, weight string) (int, error) {
 	return len(d.Lines) - 1, nil
 }
 
+// AppendBatch imports validated ParseBatchImport results, checking the existing
+// document and earlier rows of the batch in one pass.
+func (d *PhraseDoc) AppendBatch(entries []PhraseEntry) int {
+	if len(entries) == 0 {
+		return 0
+	}
+	type key struct{ word, code string }
+	// Index only incoming keys, even for a small paste into a large dictionary.
+	pending := make(map[key]bool, len(entries))
+	for _, e := range entries {
+		pending[key{e.Word, e.Code}] = true
+	}
+	for _, l := range d.Lines {
+		if l.IsEntry {
+			delete(pending, key{l.Word, l.Code})
+		}
+	}
+	oldLen := len(d.Lines)
+	for _, e := range entries {
+		k := key{e.Word, e.Code}
+		if !pending[k] {
+			continue
+		}
+		delete(pending, k)
+		d.Lines = append(d.Lines, PhraseLine{IsEntry: true, Modified: true, Word: e.Word, Code: e.Code, Weight: e.Weight})
+	}
+	return len(d.Lines) - oldLen
+}
+
 // UpdateEntry edits an existing entry in place without disturbing surrounding comments or order.
 func (d *PhraseDoc) UpdateEntry(lineIdx int, word, code, weight string) error {
 	if lineIdx < 0 || lineIdx >= len(d.Lines) || !d.Lines[lineIdx].IsEntry {
@@ -220,7 +255,7 @@ func (d *PhraseDoc) DeleteEntry(lineIdx int) error {
 	if lineIdx < 0 || lineIdx >= len(d.Lines) || !d.Lines[lineIdx].IsEntry {
 		return errors.New("目标短语行不存在")
 	}
-	d.Lines = append(d.Lines[:lineIdx], d.Lines[lineIdx+1:]...)
+	d.Lines = slices.Delete(d.Lines, lineIdx, lineIdx+1)
 	return nil
 }
 
@@ -229,20 +264,34 @@ func (d *PhraseDoc) Format() string {
 	if len(d.Lines) == 0 {
 		return ""
 	}
+	size := len(d.Lines) * len(d.LineEnding)
+	for i := range d.Lines {
+		size += len(d.Lines[i].Raw)
+	}
+	var sb strings.Builder
+	sb.Grow(size)
+	_ = d.writeTo(&sb)
+	return sb.String()
+}
+
+func (d *PhraseDoc) writeTo(w io.StringWriter) error {
 	eol := d.LineEnding
 	if eol == "" {
 		eol = "\n"
 	}
-	var sb strings.Builder
 	for _, l := range d.Lines {
+		raw := l.Raw
 		if l.IsEntry && l.Modified {
-			sb.WriteString(formatPhraseEntry(l.Word, l.Code, l.Weight, l.ExtraCols))
-		} else {
-			sb.WriteString(l.Raw)
+			raw = formatPhraseEntry(l.Word, l.Code, l.Weight, l.ExtraCols)
 		}
-		sb.WriteString(eol)
+		if _, err := w.WriteString(raw); err != nil {
+			return err
+		}
+		if _, err := w.WriteString(eol); err != nil {
+			return err
+		}
 	}
-	return sb.String()
+	return nil
 }
 
 func formatPhraseEntry(word, code, weight, extra string) string {
@@ -266,30 +315,39 @@ func SavePhraseDoc(doc *PhraseDoc, expected *FileFingerprint) (FileFingerprint, 
 			return cur, ErrExternalModified
 		}
 	}
-	content := doc.Format()
-	if err := atomicWriteFileChecked(doc.Path, []byte(content), 0o644, expected); err != nil {
+	// Compute the fingerprint of the exact bytes sent to the temporary file.
+	hash := sha256.New()
+	err := atomicWrite(doc.Path, 0o644, expected, func(w io.Writer) error {
+		buf := bufio.NewWriterSize(io.MultiWriter(w, hash), 64<<10)
+		if err := doc.writeTo(buf); err != nil {
+			return err
+		}
+		return buf.Flush()
+	})
+	if err != nil {
 		return FileFingerprint{}, err
 	}
-	fp, err := ReadFingerprint(doc.Path)
-	if err == nil {
-		doc.Fingerprint = fp
-		for i := range doc.Lines {
-			if doc.Lines[i].IsEntry && doc.Lines[i].Modified {
-				doc.Lines[i].Raw = formatPhraseEntry(doc.Lines[i].Word, doc.Lines[i].Code, doc.Lines[i].Weight, doc.Lines[i].ExtraCols)
-				doc.Lines[i].Modified = false
-			}
+	doc.Fingerprint = FileFingerprint{Exists: true, SHA256: fmt.Sprintf("%x", hash.Sum(nil))}
+	if info, err := os.Stat(doc.Path); err == nil {
+		doc.Fingerprint.MtimeUnixNano = info.ModTime().UnixNano()
+	}
+	for i := range doc.Lines {
+		l := &doc.Lines[i]
+		if l.IsEntry && l.Modified {
+			l.Raw = formatPhraseEntry(l.Word, l.Code, l.Weight, l.ExtraCols)
+			l.Modified = false
 		}
 	}
-	return fp, err
+	return doc.Fingerprint, nil
 }
 
 // ParseBatchImport parses pasted text (Tab- or space-separated `word code [weight]` per line).
 func ParseBatchImport(text string) ([]PhraseEntry, []string) {
 	var entries []PhraseEntry
 	var errs []string
-	lines := strings.Split(text, "\n")
-	for i, raw := range lines {
-		lineNo := i + 1
+	lineNo := 0
+	for raw := range strings.Lines(text) {
+		lineNo++
 		trimmed := strings.TrimSpace(strings.TrimRight(raw, "\r"))
 		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
 			continue

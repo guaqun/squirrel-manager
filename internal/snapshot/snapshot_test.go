@@ -1,6 +1,7 @@
 package snapshot
 
 import (
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -126,6 +127,10 @@ func TestFullSnapshotUserDBRestoreGuard(t *testing.T) {
 	if err != nil || !res.RestoredUserDB {
 		t.Fatalf("expected userdb restore to succeed when Squirrel stopped, got (%+v, %v)", res, err)
 	}
+	backup, err := os.ReadFile(filepath.Join(paths.SnapshotsDir(), res.PreRestoreSnapshotID, "files", "rime_ice.userdb", "000001.ldb"))
+	if err != nil || string(backup) != "leveldb-v2" {
+		t.Fatalf("pre-restore DB backup=%q, err=%v", backup, err)
+	}
 	gotDB, _ := os.ReadFile(filepath.Join(paths.RimeDir, "rime_ice.userdb", "000001.ldb"))
 	if string(gotDB) != "leveldb-v1" {
 		t.Errorf("userdb content = %q, want leveldb-v1", string(gotDB))
@@ -160,5 +165,86 @@ func TestConfigSnapshotExcludesUpstreamDirsAndLargeUnknownFiles(t *testing.T) {
 	}
 	if len(info.Excluded) < 2 {
 		t.Errorf("expected at least 2 excluded entries (cn_dicts/, huge_model.gram), got %+v", info.Excluded)
+	}
+}
+
+func TestRestoreVerifiesAllFilesBeforeWriting(t *testing.T) {
+	for _, damage := range []string{"same size", "missing", "upstream manifest"} {
+		t.Run(damage, func(t *testing.T) {
+			p := rime.Paths{RimeDir: t.TempDir(), AppDir: t.TempDir()}
+			writeTestFile(t, p.ManifestPath(), `{"commit":"abc"}`)
+			first := filepath.Join(p.RimeDir, "a.custom.yaml")
+			writeTestFile(t, first, "original")
+			writeTestFile(t, filepath.Join(p.RimeDir, "z.custom.yaml"), "valid")
+			s, err := Create(p, CreateOptions{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			writeTestFile(t, first, "newer")
+			dir := filepath.Join(p.SnapshotsDir(), s.ID)
+			last := filepath.Join(dir, "files", "z.custom.yaml")
+			switch damage {
+			case "same size":
+				writeTestFile(t, last, "BAD!!")
+			case "missing":
+				if err := os.Remove(last); err != nil {
+					t.Fatal(err)
+				}
+			case "upstream manifest":
+				writeTestFile(t, filepath.Join(dir, "upstream_manifest.json"), `{"commit":"xyz"}`)
+			}
+			if _, err := Restore(p, s.ID, RestoreOptions{}); err == nil {
+				t.Fatal("corruption accepted")
+			}
+			if got, err := os.ReadFile(first); err != nil || string(got) != "newer" {
+				t.Fatalf("partial restore: %q %v", got, err)
+			}
+		})
+	}
+}
+
+func TestLegacySnapshotRestoresWithoutRemovingNewFiles(t *testing.T) {
+	p := rime.Paths{AppDir: t.TempDir(), RimeDir: t.TempDir()}
+	writeTestFile(t, p.ManifestPath(), `{"commit":"old"}`)
+	patch := filepath.Join(p.RimeDir, "default.custom.yaml")
+	writeTestFile(t, patch, "original")
+	info, err := Create(p, CreateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Legacy snapshots recorded SHA-256 for files but not for the upstream manifest.
+	info.UpstreamManifestSHA256 = ""
+	b, err := json.Marshal(info)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeTestFile(t, filepath.Join(p.SnapshotsDir(), info.ID, "manifest.json"), string(b))
+	other := filepath.Join(p.RimeDir, "new.dict.yaml")
+	writeTestFile(t, other, "personal")
+	writeTestFile(t, patch, "edited")
+	if _, err := Restore(p, info.ID, RestoreOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	for path, want := range map[string]string{patch: "original", other: "personal"} {
+		if got, err := os.ReadFile(path); err != nil || string(got) != want {
+			t.Errorf("%s=%q, err=%v", path, got, err)
+		}
+	}
+}
+
+func TestListLoadsOnlySummary(t *testing.T) {
+	paths := rime.Paths{RimeDir: t.TempDir(), AppDir: t.TempDir()}
+	writeTestFile(t, filepath.Join(paths.RimeDir, "default.custom.yaml"), "patch: {}")
+	info, err := Create(paths, CreateOptions{Type: TypeConfig, Reason: "test"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	list, err := List(paths)
+	if err != nil || len(list) != 1 || list[0].ID != info.ID || list[0].TotalBytes != info.TotalBytes || list[0].Files != nil || list[0].FileCount != 1 {
+		t.Fatalf("summaries %+v %v", list, err)
+	}
+	loaded, err := Load(paths, list[0].ID)
+	if err != nil || len(loaded.Files) != 1 || loaded.Files[0].SHA256 != info.Files[0].SHA256 {
+		t.Fatalf("details %+v %v", loaded, err)
 	}
 }

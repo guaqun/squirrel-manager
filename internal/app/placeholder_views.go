@@ -12,6 +12,14 @@ import (
 func settingsView(st *State) {
 	c := ui.Current()
 	ui.ScrollView().Style(s.Width(s.Fill), s.Grow(1), s.Padding(16, 24, 24, 24), s.Gap(16)).Children(func() {
+		ui.Row().Style(cardStyle, s.Align(s.Center), s.Gap(14)).Children(func() {
+			ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(4)).Children(func() {
+				ui.Text("保存前预览配置变更").Style(cardTitle)
+				ui.Text("修改方案、输入设置、外观或应用规则时，先查看 YAML 补丁的增删行，确认后再保存。").Style(mutedText)
+			})
+			ui.Switch(st.PreviewPatches, "").OnChange(func() { st.savePreviewPreference(c) })
+		})
+
 		// Network Proxy settings card (applies to brew & git, LAN sync always direct)
 		ui.Column().Style(cardStyle).Children(func() {
 			ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween)).Children(func() {

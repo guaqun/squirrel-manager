@@ -406,7 +406,7 @@ type AppearanceSettings struct {
 // so opening Appearance never resets user's font/corner settings to hardcoded defaults.
 func ReadAppearanceSettings(rimeDir string) (AppearanceSettings, error) {
 	sqCustomPath := filepath.Join(rimeDir, "squirrel.custom.yaml")
-	fp, err := ReadFingerprint(sqCustomPath)
+	patchMap, fp, err := readPatchMap(sqCustomPath)
 	if err != nil {
 		return AppearanceSettings{}, err
 	}
@@ -421,8 +421,7 @@ func ReadAppearanceSettings(rimeDir string) (AppearanceSettings, error) {
 		Adjustments:        DefaultThemeAdjustments(),
 	}
 
-	patchMap, err := readPatchMap(sqCustomPath)
-	if err != nil || patchMap == nil {
+	if patchMap == nil {
 		return res, nil
 	}
 
@@ -487,36 +486,41 @@ func ReadAppearanceSettings(rimeDir string) (AppearanceSettings, error) {
 		res.DarkPalette = readPaletteFromSchemeMap(managedDarkMap, res.DarkPalette)
 	}
 
-	// Read app_options/<bundle_id>/ascii_mode (both slash-path and nested forms)
-	rulesMap := map[string]AppOptionMode{}
-	for k, v := range patchMap {
-		if strings.HasPrefix(k, "app_options/") && strings.HasSuffix(k, "/ascii_mode") {
-			bid := strings.TrimSuffix(strings.TrimPrefix(k, "app_options/"), "/ascii_mode")
-			if bid != "" {
-				if b, ok := v.(bool); ok {
-					if b {
-						rulesMap[bid] = AppModeEnglish
-					} else {
-						rulesMap[bid] = AppModeChinese
-					}
+	// Accept flat, nested and partially flattened app_options patches.
+	rulesMap := make(map[string]AppOptionMode)
+	// Prefer an explicit slash key over a map at the same level, regardless
+	// of Go's map iteration order. Updating or deleting handles every copy.
+	collect := func(options map[string]any, prefix string) {
+		for key, raw := range options {
+			id, ok := strings.CutPrefix(key, prefix)
+			if !ok {
+				continue
+			}
+			bid, flat := strings.CutSuffix(id, "/ascii_mode")
+			if bid == "" || strings.Contains(bid, "/") {
+				continue
+			}
+			if !flat {
+				if _, ok := options[key+"/ascii_mode"].(bool); ok {
+					continue
+				}
+				entry, _ := raw.(map[string]any)
+				raw = entry["ascii_mode"]
+			}
+			if english, ok := raw.(bool); ok {
+				if english {
+					rulesMap[bid] = AppModeEnglish
+				} else {
+					rulesMap[bid] = AppModeChinese
 				}
 			}
 		}
 	}
 	if nested, ok := patchMap["app_options"].(map[string]any); ok {
-		for bid, raw := range nested {
-			if m, ok := raw.(map[string]any); ok {
-				if b, ok := m["ascii_mode"].(bool); ok {
-					if b {
-						rulesMap[bid] = AppModeEnglish
-					} else {
-						rulesMap[bid] = AppModeChinese
-					}
-				}
-			}
-		}
+		collect(nested, "")
 	}
-
+	collect(patchMap, "app_options/")
+	res.AppRules = make([]AppOptionRule, 0, len(rulesMap))
 	presetNames := map[string]string{}
 	for _, pa := range PresetApps() {
 		presetNames[pa.BundleID] = pa.Name
@@ -660,6 +664,10 @@ func ApplyManagedTheme(squirrelCustomPath string, expected *FileFingerprint, bas
 // ApplyManagedPalettes writes custom Light & Dark ThemePalettes into squirrel_manager_light &
 // squirrel_manager_dark and points style/color_scheme & style/color_scheme_dark to them.
 func ApplyManagedPalettes(squirrelCustomPath string, expected *FileFingerprint, light, dark ThemePalette, adj ThemeAdjustments) (FileFingerprint, error) {
+	return savePrepared(PrepareManagedPalettes(squirrelCustomPath, expected, light, dark, adj))
+}
+
+func PrepareManagedPalettes(squirrelCustomPath string, expected *FileFingerprint, light, dark ThemePalette, adj ThemeAdjustments) (PreparedPatch, error) {
 	if strings.TrimSpace(light.Name) == "" {
 		light.Name = "鼠管家自定义 Light"
 	}
@@ -668,13 +676,13 @@ func ApplyManagedPalettes(squirrelCustomPath string, expected *FileFingerprint, 
 	}
 	lightNode, err := BuildManagedThemeNode(light, adj)
 	if err != nil {
-		return FileFingerprint{}, err
+		return PreparedPatch{}, err
 	}
 	darkNode, err := BuildManagedThemeNode(dark, adj)
 	if err != nil {
-		return FileFingerprint{}, err
+		return PreparedPatch{}, err
 	}
-	return PatchFile(squirrelCustomPath, expected, []PatchOp{
+	return PreparePatch(squirrelCustomPath, expected, []PatchOp{
 		SetNodeOp("preset_color_schemes/"+ManagedLightScheme, lightNode),
 		SetNodeOp("preset_color_schemes/"+ManagedDarkScheme, darkNode),
 		SetOp("style/color_scheme", ManagedLightScheme),
@@ -817,6 +825,10 @@ func ParseImportedThemeYAML(data []byte) (light, dark ThemePalette, adj ThemeAdj
 // SelectUserScheme switches style/color_scheme (if lightScheme != "") and/or style/color_scheme_dark
 // (if darkScheme != "") independently without deleting any preset blocks.
 func SelectUserScheme(squirrelCustomPath string, expected *FileFingerprint, lightScheme, darkScheme string) (FileFingerprint, error) {
+	return savePrepared(PrepareUserScheme(squirrelCustomPath, expected, lightScheme, darkScheme))
+}
+
+func PrepareUserScheme(squirrelCustomPath string, expected *FileFingerprint, lightScheme, darkScheme string) (PreparedPatch, error) {
 	var ops []PatchOp
 	if strings.TrimSpace(lightScheme) != "" {
 		ops = append(ops, SetOp("style/color_scheme", strings.TrimSpace(lightScheme)))
@@ -825,27 +837,31 @@ func SelectUserScheme(squirrelCustomPath string, expected *FileFingerprint, ligh
 		ops = append(ops, SetOp("style/color_scheme_dark", strings.TrimSpace(darkScheme)))
 	}
 	if len(ops) == 0 {
-		return FileFingerprint{}, errors.New("未指定目标主题名称")
+		return PreparedPatch{}, errors.New("未指定目标主题名称")
 	}
-	return PatchFile(squirrelCustomPath, expected, ops)
+	return PreparePatch(squirrelCustomPath, expected, ops)
 }
 
 // SaveAppRule sets or deletes app_options/<bundle_id>/ascii_mode in squirrel.custom.yaml.
 func SaveAppRule(squirrelCustomPath string, expected *FileFingerprint, bundleID string, mode AppOptionMode) (FileFingerprint, error) {
+	return savePrepared(PrepareAppRule(squirrelCustomPath, expected, bundleID, mode))
+}
+
+func PrepareAppRule(squirrelCustomPath string, expected *FileFingerprint, bundleID string, mode AppOptionMode) (PreparedPatch, error) {
 	bid := strings.TrimSpace(bundleID)
 	if bid == "" || strings.ContainsAny(bid, " /\t\r\n") {
-		return FileFingerprint{}, errors.New("无效的 Bundle ID（不能包含空格或斜杠）")
+		return PreparedPatch{}, errors.New("无效的 Bundle ID（不能包含空格或斜杠）")
 	}
 	key := "app_options/" + bid + "/ascii_mode"
 	switch mode {
 	case AppModeEnglish:
-		return PatchFile(squirrelCustomPath, expected, []PatchOp{SetOp(key, true)})
+		return PreparePatch(squirrelCustomPath, expected, []PatchOp{SetOp(key, true)})
 	case AppModeChinese:
-		return PatchFile(squirrelCustomPath, expected, []PatchOp{SetOp(key, false)})
+		return PreparePatch(squirrelCustomPath, expected, []PatchOp{SetOp(key, false)})
 	case AppModeFollow:
-		return PatchFile(squirrelCustomPath, expected, []PatchOp{DeleteOp(key)})
+		return PreparePatch(squirrelCustomPath, expected, []PatchOp{DeleteOp(key)})
 	default:
-		return FileFingerprint{}, fmt.Errorf("未知的模式: %q", mode)
+		return PreparedPatch{}, fmt.Errorf("未知的模式: %q", mode)
 	}
 }
 

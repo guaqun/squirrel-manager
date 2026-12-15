@@ -28,41 +28,24 @@ type ResolvedAppMeta struct {
 	IconPNG  []byte
 }
 
-var (
-	appMetaMu    sync.RWMutex
-	appMetaCache = map[string]ResolvedAppMeta{}
-)
+var loadIconAppKit sync.Once
 
-// ResolveAppMeta looks up the installed macOS application for bundleID via NSWorkspace,
-// returning its localized display name and PNG icon bytes (cached in memory).
+// ResolveAppMeta returns the localized name and a temporary PNG for the UI.
+// Only the page owns a cache, so the encoded bytes can be collected immediately.
 func ResolveAppMeta(bundleID string) ResolvedAppMeta {
-	bid := strings.TrimSpace(bundleID)
-	if bid == "" {
+	bundleID = strings.TrimSpace(bundleID)
+	if bundleID == "" {
 		return ResolvedAppMeta{}
 	}
-	appMetaMu.RLock()
-	if cached, ok := appMetaCache[bid]; ok {
-		appMetaMu.RUnlock()
-		return cached
-	}
-	appMetaMu.RUnlock()
-
-	meta := resolveAppMetaDarwin(bid)
-
-	appMetaMu.Lock()
-	appMetaCache[bid] = meta
-	appMetaMu.Unlock()
-	return meta
-}
-
-func resolveAppMetaDarwin(bundleID string) ResolvedAppMeta {
 	res := ResolvedAppMeta{BundleID: bundleID}
 	if err := initDarwinFrameworks(); err != nil {
 		return res
 	}
-	_, _ = purego.Dlopen("/System/Library/Frameworks/AppKit.framework/AppKit", purego.RTLD_LAZY|purego.RTLD_GLOBAL)
+	loadIconAppKit.Do(func() {
+		_, _ = purego.Dlopen("/System/Library/Frameworks/AppKit.framework/AppKit", purego.RTLD_LAZY|purego.RTLD_GLOBAL)
+	})
 
-	_ = runOnMainWithTimeout(2*time.Second, func() {
+	ok := runOnMainWithTimeout(2*time.Second, func() {
 		poolCls := objc.GetClass("NSAutoreleasePool")
 		var pool objc.ID
 		if poolCls != 0 {
@@ -185,5 +168,8 @@ func resolveAppMetaDarwin(bundleID string) ResolvedAppMeta {
 		copy(out, src)
 		res.IconPNG = out
 	})
+	if !ok {
+		return ResolvedAppMeta{BundleID: bundleID}
+	}
 	return res
 }

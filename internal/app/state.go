@@ -4,9 +4,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -48,9 +50,9 @@ type LogEntry struct {
 
 // State holds all reactive UI state for Squirrel Manager.
 type State struct {
-	Win        *mygo.Window
-	Paths      rime.Paths
-	AppIconImg ui.ImageSource
+	Win         *mygo.Window
+	Paths       rime.Paths
+	sidebarIcon func() ui.ImageSource
 
 	// Navigation & appearance
 	Page      *ui.Signal[string]
@@ -79,8 +81,13 @@ type State struct {
 	deployCancel        context.CancelFunc
 
 	// Refresh concurrency control (main thread only)
-	refreshGen    uint64
-	refreshCancel context.CancelFunc
+	refreshGen      uint64
+	refreshQueued   bool
+	windowCtx       context.Context
+	closeWhenIdle   bool
+	pageCancel      context.CancelFunc
+	BackupReady     *ui.Signal[bool]
+	PhraseLoadError *ui.Signal[string]
 
 	// 24h in-memory cache for explicit Squirrel brew update check (main thread only)
 	updateCheckedAt     time.Time
@@ -93,6 +100,10 @@ type State struct {
 	ConflictFile          *ui.Signal[string]
 	pendingConflictReload func()
 	pendingConflictForce  func()
+
+	PreviewPatches  *ui.Signal[bool]
+	PatchReviewOpen *ui.Signal[bool]
+	PatchReview     *ui.Signal[*patchReview]
 
 	// Input Settings page (M1)
 	InputCfg *ui.Signal[rime.InputSettings]
@@ -145,7 +156,9 @@ type State struct {
 	WallpaperExtracting      *ui.Signal[bool]
 	NewAppBundleID           *ui.Signal[string]
 	NewAppMode               *ui.Signal[int]
-	AppIconsVer              *ui.Signal[int]
+	AppRuleTab               *ui.Signal[int]
+	iconSlot                 chan struct{}
+	resolveIcon              func(string) rime.ResolvedAppMeta
 
 	// M2: Rime-ice updater & schema management
 	RimeIceCheck      *ui.Signal[catalog.UpdateCheckResult]
@@ -160,6 +173,11 @@ type State struct {
 	ConfirmSquirrelInstall *ui.Signal[bool]
 	ConfirmSquirrelUpgrade *ui.Signal[bool]
 
+	detailGeneration uint64
+	SnapshotReview   *ui.Signal[*snapshotReview]
+	SyncHistory      *ui.Signal[[]syncbackend.HistoryEntry]
+	SyncHistoryOpen  *ui.Signal[bool]
+
 	// M2: Snapshots & Rollback
 	Snapshots              *ui.Signal[[]snapshot.Info]
 	SnapshotKeepCount      *ui.Signal[int]
@@ -173,30 +191,31 @@ type State struct {
 	ViewingSnapshot        *ui.Signal[snapshot.Info]
 
 	// M2+: Sync configuration, 3-mode backend (Local / S3 / WebDAV), cloud dir suggestions
-	SyncDirInput       *ui.Signal[string]
-	SyncIDInput        *ui.Signal[string]
-	SyncDirty          *ui.Signal[bool]
-	SyncAdvancedOpen   *ui.Signal[bool]
-	SyncCardHighlight  *ui.Signal[bool]
-	SyncStepStatus     *ui.Signal[string]
-	SyncResult         *ui.Signal[rime.SyncResult]
-	HasSyncResult      *ui.Signal[bool]
-	syncResultGen      uint64
-	SyncBackendMode    *ui.Signal[int] // 0=Local, 1=S3, 2=WebDAV
-	DetectedCloudDirs  *ui.Signal[[]syncbackend.DetectedCloudDir]
-	TestingConnection  *ui.Signal[bool]
-	S3Endpoint         *ui.Signal[string]
-	S3Region           *ui.Signal[string]
-	S3Bucket           *ui.Signal[string]
-	S3Prefix           *ui.Signal[string]
-	S3UseSSL           *ui.Signal[bool]
-	S3AccessKey        *ui.Signal[string]
-	S3SecretKey        *ui.Signal[string]
-	WebDAVURL          *ui.Signal[string]
-	WebDAVPrefix       *ui.Signal[string]
-	WebDAVUser         *ui.Signal[string]
-	WebDAVPass         *ui.Signal[string]
-	syncBackendLoaded  bool
+	SyncDirInput      *ui.Signal[string]
+	SyncIDInput       *ui.Signal[string]
+	SyncDirty         *ui.Signal[bool]
+	SyncAdvancedOpen  *ui.Signal[bool]
+	SyncCardHighlight *ui.Signal[bool]
+	SyncStepStatus    *ui.Signal[string]
+	SyncResult        *ui.Signal[rime.SyncResult]
+	HasSyncResult     *ui.Signal[bool]
+	syncResultGen     uint64
+	SyncBackendMode   *ui.Signal[int] // 0=Local, 1=S3, 2=WebDAV
+	DetectedCloudDirs *ui.Signal[[]syncbackend.DetectedCloudDir]
+	TestingConnection *ui.Signal[bool]
+	S3Endpoint        *ui.Signal[string]
+	S3Region          *ui.Signal[string]
+	S3Bucket          *ui.Signal[string]
+	S3Prefix          *ui.Signal[string]
+	S3UseSSL          *ui.Signal[bool]
+	S3AccessKey       *ui.Signal[string]
+	S3SecretKey       *ui.Signal[string]
+	WebDAVURL         *ui.Signal[string]
+	WebDAVPrefix      *ui.Signal[string]
+	WebDAVUser        *ui.Signal[string]
+	WebDAVPass        *ui.Signal[string]
+	syncBackendLoaded bool
+
 	OtherSyncDevices      *ui.Signal[[]rime.SyncDeviceBackup]
 	ConfirmRestoreSyncDev *ui.Signal[bool]
 	PendingRestoreSyncDev *ui.Signal[rime.SyncDeviceBackup]
@@ -257,38 +276,45 @@ func NewState() *State {
 	autoSyncSt := syncbackend.LoadAutoSyncStatus(paths.AppDir)
 
 	return &State{
-		Paths:                  paths,
-		Page:                   ui.NewSignal(PageOverview),
-		ThemeMode:              ui.NewSignal(0),
-		Loading:                ui.NewSignal(false),
-		Loaded:                 ui.NewSignal(false),
-		UpdateChecking:         ui.NewSignal(false),
-		Snapshot:               ui.NewSignalFunc(rime.EnvironmentSnapshot{Paths: paths}, nil),
-		Report:                 ui.NewSignalFunc(doctor.Report{}, nil),
-		OnboardingDismissed:    ui.NewSignal(false),
-		BusyMessage:            ui.NewSignal(""),
-		PendingDeploy:          ui.NewSignal(false),
-		Deploying:              ui.NewSignal(false),
-		DeployStage:            ui.NewSignal(""),
-		DeployResult:           ui.NewSignalFunc(rime.DeployResult{}, nil),
-		HasDeployResult:        ui.NewSignal(false),
-		RollbackCandidateID:    ui.NewSignal(""),
-		ConfirmOverwrite:       ui.NewSignal(false),
-		ConflictFile:           ui.NewSignal(""),
-		InputCfg:               ui.NewSignalFunc(rime.InputSettings{PageSize: 5}, nil),
-		PhraseDoc:              ui.NewSignalFunc[*rime.PhraseDoc](nil, nil),
-		PhraseEntries:          ui.NewSignalFunc([]rime.PhraseEntry(nil), nil),
-		PhraseQuery:            ui.NewSignal(""),
-		PhraseFormWord:         ui.NewSignal(""),
-		PhraseFormCode:         ui.NewSignal(""),
-		PhraseFormWeight:       ui.NewSignal(""),
-		PhraseEditingLine:      ui.NewSignal(-1),
-		PhraseHighlightLine:    ui.NewSignal(-1),
-		ConfirmDeletePhrase:    ui.NewSignal(false),
-		PendingDeletePhrase:    ui.NewSignalFunc(rime.PhraseEntry{}, nil),
-		BatchImportOpen:        ui.NewSignal(false),
-		BatchBuf:               batchBuf,
-		BatchEditorState:       batchEd,
+		Paths:               paths,
+		windowCtx:           context.Background(),
+		Page:                ui.NewSignal(PageOverview),
+		ThemeMode:           ui.NewSignal(0),
+		Loading:             ui.NewSignal(false),
+		Loaded:              ui.NewSignal(false),
+		BackupReady:         ui.NewSignal(false),
+		PhraseLoadError:     ui.NewSignal(""),
+		UpdateChecking:      ui.NewSignal(false),
+		Snapshot:            ui.NewSignalFunc(rime.EnvironmentSnapshot{Paths: paths}, nil),
+		Report:              ui.NewSignalFunc(doctor.Report{}, nil),
+		OnboardingDismissed: ui.NewSignal(false),
+		BusyMessage:         ui.NewSignal(""),
+		PendingDeploy:       ui.NewSignal(false),
+		Deploying:           ui.NewSignal(false),
+		DeployStage:         ui.NewSignal(""),
+		DeployResult:        ui.NewSignalFunc(rime.DeployResult{}, nil),
+		HasDeployResult:     ui.NewSignal(false),
+		RollbackCandidateID: ui.NewSignal(""),
+		ConfirmOverwrite:    ui.NewSignal(false),
+		ConflictFile:        ui.NewSignal(""),
+		PreviewPatches:      ui.NewSignal(loadPreviewPreference(paths.AppDir)),
+		PatchReviewOpen:     ui.NewSignal(false),
+		PatchReview:         ui.NewSignal[*patchReview](nil),
+		InputCfg:            ui.NewSignalFunc(rime.InputSettings{PageSize: 5}, nil),
+		PhraseDoc:           ui.NewSignalFunc[*rime.PhraseDoc](nil, nil),
+		PhraseEntries:       ui.NewSignalFunc([]rime.PhraseEntry(nil), nil),
+		PhraseQuery:         ui.NewSignal(""),
+		PhraseFormWord:      ui.NewSignal(""),
+		PhraseFormCode:      ui.NewSignal(""),
+		PhraseFormWeight:    ui.NewSignal(""),
+		PhraseEditingLine:   ui.NewSignal(-1),
+		PhraseHighlightLine: ui.NewSignal(-1),
+		ConfirmDeletePhrase: ui.NewSignal(false),
+		PendingDeletePhrase: ui.NewSignalFunc(rime.PhraseEntry{}, nil),
+		BatchImportOpen:     ui.NewSignal(false),
+		BatchBuf:            batchBuf,
+		BatchEditorState:    batchEd,
+
 		AppearanceCfg:            ui.NewSignalFunc(rime.AppearanceSettings{BaseThemeID: rime.BaseThemeCreamOrange, LightPalette: defTheme.Light, DarkPalette: defTheme.Dark, Adjustments: defAdj}, nil),
 		AppearanceDirty:          ui.NewSignal(false),
 		AppearanceTab:            ui.NewSignal(0),
@@ -321,7 +347,10 @@ func NewState() *State {
 		WallpaperExtracting:      ui.NewSignal(false),
 		NewAppBundleID:           ui.NewSignal(""),
 		NewAppMode:               ui.NewSignal(0),
-		AppIconsVer:              ui.NewSignal(0),
+		AppRuleTab:               ui.NewSignal(0),
+		iconSlot:                 make(chan struct{}, 1),
+		resolveIcon:              rime.ResolveAppMeta,
+
 		RimeIceCheck:           ui.NewSignalFunc(catalog.UpdateCheckResult{}, nil),
 		RimeIceChecking:        ui.NewSignal(false),
 		PendingUpdatePlan:      ui.NewSignalFunc[*catalog.UpdatePlan](nil, nil),
@@ -330,6 +359,9 @@ func NewState() *State {
 		HasUpdateReport:        ui.NewSignal(false),
 		ConfirmSquirrelInstall: ui.NewSignal(false),
 		ConfirmSquirrelUpgrade: ui.NewSignal(false),
+		SnapshotReview:         ui.NewSignal[*snapshotReview](nil),
+		SyncHistory:            ui.NewSignalFunc([]syncbackend.HistoryEntry(nil), nil),
+		SyncHistoryOpen:        ui.NewSignal(false),
 		Snapshots:              ui.NewSignalFunc([]snapshot.Info(nil), nil),
 		SnapshotKeepCount:      ui.NewSignal(10),
 		ConfirmFullSnapshot:    ui.NewSignal(false),
@@ -362,39 +394,43 @@ func NewState() *State {
 		WebDAVPrefix:           ui.NewSignal("rime-sync"),
 		WebDAVUser:             ui.NewSignal(""),
 		WebDAVPass:             ui.NewSignal(""),
-		OtherSyncDevices:       ui.NewSignalFunc([]rime.SyncDeviceBackup(nil), nil),
-		ConfirmRestoreSyncDev:  ui.NewSignal(false),
-		PendingRestoreSyncDev:  ui.NewSignalFunc(rime.SyncDeviceBackup{}, nil),
-		ScheduleEnabled:        ui.NewSignal(schedCfg.Enabled),
-		ScheduleMode:           ui.NewSignal(schedModeIdx),
-		ScheduleHour:           ui.NewSignal(schedCfg.Hour),
-		ScheduleMinute:         ui.NewSignal(schedCfg.Minute),
-		ScheduleInterval:       ui.NewSignal(schedCfg.IntervalHours),
-		AutoSyncStatus:         ui.NewSignalFunc(autoSyncSt, nil),
-		ProxyMode:              ui.NewSignal(proxyModeIdx),
-		ProxyManualURL:         ui.NewSignal(netCfg.ManualURL),
-		DetectedSystemProxy:    ui.NewSignal("检测中…"),
-		LogOpen:                ui.NewSignal(false),
-		LogTab:                 ui.NewSignal(0),
-		Logs:                   ui.NewSignalFunc([]LogEntry(nil), nil),
-		SquirrelLogTail:        ui.NewSignal(""),
-		SquirrelLogPath:        ui.NewSignal(""),
-		SquirrelLogModTime:     ui.NewSignal(""),
-		watchedMtimes:          map[string]int64{},
-	}
-}
 
-func (st *State) AttachWindow(win *mygo.Window) {
-	st.Win = win
+		OtherSyncDevices:      ui.NewSignalFunc([]rime.SyncDeviceBackup(nil), nil),
+		ConfirmRestoreSyncDev: ui.NewSignal(false),
+		PendingRestoreSyncDev: ui.NewSignalFunc(rime.SyncDeviceBackup{}, nil),
+		ScheduleEnabled:       ui.NewSignal(schedCfg.Enabled),
+		ScheduleMode:          ui.NewSignal(schedModeIdx),
+		ScheduleHour:          ui.NewSignal(schedCfg.Hour),
+		ScheduleMinute:        ui.NewSignal(schedCfg.Minute),
+		ScheduleInterval:      ui.NewSignal(schedCfg.IntervalHours),
+		AutoSyncStatus:        ui.NewSignalFunc(autoSyncSt, nil),
+		ProxyMode:             ui.NewSignal(proxyModeIdx),
+		ProxyManualURL:        ui.NewSignal(netCfg.ManualURL),
+		DetectedSystemProxy:   ui.NewSignal("检测中…"),
+		LogOpen:               ui.NewSignal(false),
+		LogTab:                ui.NewSignal(0),
+		Logs:                  ui.NewSignalFunc([]LogEntry(nil), nil),
+		SquirrelLogTail:       ui.NewSignal(""),
+		SquirrelLogPath:       ui.NewSignal(""),
+		SquirrelLogModTime:    ui.NewSignal(""),
+		watchedMtimes:         map[string]int64{},
+	}
 }
 
 func (st *State) SetAppIcon(pngBytes []byte) {
 	if len(pngBytes) == 0 {
 		return
 	}
-	if src, err := ui.DecodeImage(pngBytes); err == nil {
-		st.AppIconImg = src
-	}
+	// Overlap PNG decoding with native window setup. Reopened windows reuse
+	// the 64px thumbnail. The Dock keeps the original embedded image.
+	st.sidebarIcon = sync.OnceValue(func() ui.ImageSource {
+		src, err := ui.DecodeBitmapScaled(pngBytes, 64)
+		if err != nil {
+			return nil
+		}
+		return src
+	})
+	go st.sidebarIcon()
 }
 
 func (st *State) ApplyTheme(c *ui.Context, mode int) {
@@ -469,18 +505,15 @@ func (st *State) HandleConflictForce() {
 	}
 }
 
-// Refresh runs a fast, strictly local, read-only detection pass and reloads all config & snapshot models.
+// Refresh reads the local environment, then refreshes only the visible page.
 func (st *State) Refresh(c *ui.Context) {
 	if st.Loading.Peek() {
+		st.refreshQueued = true
 		return
-	}
-	if st.refreshCancel != nil {
-		st.refreshCancel()
 	}
 	st.refreshGen++
 	gen := st.refreshGen
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	st.refreshCancel = cancel
+	ctx, cancel := context.WithTimeout(st.windowCtx, 10*time.Second)
 
 	paths := st.Paths
 	st.Loading.Set(true)
@@ -488,18 +521,11 @@ func (st *State) Refresh(c *ui.Context) {
 	go func() {
 		defer cancel()
 		snap := rime.Detect(ctx, paths)
-		inputCfg, _ := rime.ReadInputSettings(paths.RimeDir, snap.CurrentSchemaID, snap.CurrentSchemaName)
-		phraseDoc, _ := rime.LoadPhraseDoc(snap.Phrases.FilePath)
-		appCfg, _ := rime.ReadAppearanceSettings(paths.RimeDir)
-		snaps, _ := snapshot.List(paths)
-		cloudDirs := syncbackend.DetectLocalCloudDirs(paths.HomeDir)
-		backendCfg := syncbackend.LoadConfig(paths.AppDir)
-		var backendCreds syncbackend.Credentials
-		needCreds := !st.syncBackendLoaded
-		if needCreds {
-			backendCreds = syncbackend.LoadCredentials()
+		if ctx.Err() == context.Canceled {
+			return
 		}
-		otherDevices := rime.ListOtherSyncDevices(snap.Sync.SyncDir, snap.Sync.InstallationID)
+		inputCfg, _ := rime.ReadInputSettings(paths.RimeDir, snap.CurrentSchemaID, snap.CurrentSchemaName)
+		appCfg, _ := rime.ReadAppearanceSettings(paths.RimeDir)
 		sqLog, sqLogPath, _ := rime.ReadSquirrelLogTail(paths.LogDir, paths.HomeDir, 80)
 		sqLogMod := ""
 		if sqLogPath != "" {
@@ -524,73 +550,22 @@ func (st *State) Refresh(c *ui.Context) {
 			st.Report.Set(rep)
 			st.PendingDeploy.Set(snap.Deploy.State == rime.DeployStatePending)
 			st.InputCfg.Set(inputCfg)
-			if phraseDoc != nil {
-				st.PhraseDoc.Set(phraseDoc)
-				st.PhraseEntries.Set(phraseDoc.Entries())
-			}
 			st.AppearanceCfg.Set(appCfg)
 			if !st.AppearanceDirty.Peek() {
 				st.applyAppearanceToDraft(appCfg)
 			}
-			st.Snapshots.Set(snaps)
-			st.DetectedCloudDirs.Set(cloudDirs)
-			if needCreds {
-				st.syncBackendLoaded = true
-				switch backendCfg.Type {
-				case syncbackend.BackendS3:
-					st.SyncBackendMode.Set(1)
-				case syncbackend.BackendWebDAV:
-					st.SyncBackendMode.Set(2)
-				default:
-					st.SyncBackendMode.Set(0)
-				}
-				st.S3Endpoint.Set(backendCfg.S3Endpoint)
-				if backendCfg.S3Region != "" {
-					st.S3Region.Set(backendCfg.S3Region)
-				}
-				st.S3Bucket.Set(backendCfg.S3Bucket)
-				if backendCfg.S3Prefix != "" {
-					st.S3Prefix.Set(backendCfg.S3Prefix)
-				}
-				st.S3UseSSL.Set(backendCfg.S3UseSSL)
-				st.WebDAVURL.Set(backendCfg.WebDAVURL)
-				if backendCfg.WebDAVPrefix != "" {
-					st.WebDAVPrefix.Set(backendCfg.WebDAVPrefix)
-				}
-				st.S3AccessKey.Set(backendCreds.S3AccessKey)
-				st.S3SecretKey.Set(backendCreds.S3SecretKey)
-				st.WebDAVUser.Set(backendCreds.WebDAVUser)
-				st.WebDAVPass.Set(backendCreds.WebDAVPass)
-			}
-			if !st.SyncDirty.Peek() {
-				dir := snap.Sync.SyncDir
-				if dir == "" && paths.HomeDir != "" {
-					dir = filepath.Join(paths.HomeDir, "Documents", "鼠须管备份")
-				}
-				st.SyncDirInput.Set(dir)
-				id := snap.Sync.InstallationID
-				if id == "" {
-					if host, err := os.Hostname(); err == nil && host != "" {
-						id = strings.TrimSuffix(host, ".local")
-					}
-					if id == "" {
-						id = "mac"
-					}
-				}
-				st.SyncIDInput.Set(id)
-			}
-			st.OtherSyncDevices.Set(otherDevices)
-			st.AutoSyncStatus.Set(syncbackend.LoadAutoSyncStatus(paths.AppDir))
 			st.SquirrelLogTail.Set(sqLog)
 			st.SquirrelLogPath.Set(sqLogPath)
 			st.SquirrelLogModTime.Set(sqLogMod)
-			st.recordWatchedMtimes(paths.RimeDir)
-
 			st.Loaded.Set(true)
 			st.Loading.Set(false)
 			st.appendLog("本地环境检测", formatDetectSummary(snap, rep), false)
-			st.PreloadAppIcons(c, appCfg.AppRules)
-			st.RefreshSystemProxy(c)
+			if st.refreshQueued {
+				st.refreshQueued = false
+				st.Refresh(c)
+				return
+			}
+			st.loadPageData(c)
 		})
 	}()
 }
@@ -757,36 +732,6 @@ func (st *State) currentDraftAdjustments() rime.ThemeAdjustments {
 	}
 }
 
-func (st *State) StartConfigWatcher(c *ui.Context) func() {
-	stopCh := make(chan struct{})
-	go func() {
-		ticker := time.NewTicker(2 * time.Second)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-stopCh:
-				return
-			case <-ticker.C:
-				if st.checkWatchedMtimesChanged(st.Paths.RimeDir) {
-					c.Post(func() {
-						if st.Deploying.Peek() || st.Loading.Peek() || st.BusyMessage.Peek() != "" {
-							return
-						}
-						if st.PhraseEditingLine.Peek() >= 0 || strings.TrimSpace(st.PhraseFormWord.Peek()) != "" {
-							c.Toast("检测到配置文件被外部修改，保存前将进行冲突校验")
-							return
-						}
-						st.Refresh(c)
-					})
-				}
-			}
-		}
-	}()
-	return func() {
-		close(stopCh)
-	}
-}
-
 func (st *State) recordWatchedMtimes(rimeDir string) {
 	m := scanWatchedMtimes(rimeDir)
 	st.watchMu.Lock()
@@ -798,21 +743,9 @@ func (st *State) checkWatchedMtimesChanged(rimeDir string) bool {
 	cur := scanWatchedMtimes(rimeDir)
 	st.watchMu.Lock()
 	defer st.watchMu.Unlock()
-	if len(st.watchedMtimes) == 0 {
-		st.watchedMtimes = cur
-		return false
-	}
-	if len(cur) != len(st.watchedMtimes) {
-		st.watchedMtimes = cur
-		return true
-	}
-	for k, v := range cur {
-		if st.watchedMtimes[k] != v {
-			st.watchedMtimes = cur
-			return true
-		}
-	}
-	return false
+	changed := !maps.Equal(st.watchedMtimes, cur)
+	st.watchedMtimes = cur
+	return changed
 }
 
 func scanWatchedMtimes(rimeDir string) map[string]int64 {
@@ -825,10 +758,7 @@ func scanWatchedMtimes(rimeDir string) map[string]int64 {
 		if e.IsDir() {
 			continue
 		}
-		lower := strings.ToLower(e.Name())
-		if strings.HasSuffix(lower, ".custom.yaml") ||
-			(strings.HasPrefix(lower, "custom_phrase") && strings.HasSuffix(lower, ".txt")) ||
-			lower == "installation.yaml" {
+		if watchedConfig(e.Name()) {
 			if info, serr := os.Stat(filepath.Join(rimeDir, e.Name())); serr == nil {
 				out[e.Name()] = info.ModTime().UnixNano()
 			}
@@ -854,10 +784,12 @@ func (st *State) SwitchToSquirrelAndDeploy(c *ui.Context) {
 		restoreID = prev
 	}
 	if rime.SelectInputSourceByID("squirrel") {
+		st.Deploying.Set(true)
 		st.appendLog("切换输入源", "已临时切换到鼠须管以唤醒进程", false)
 		go func() {
 			time.Sleep(250 * time.Millisecond)
 			c.Post(func() {
+				st.Deploying.Set(false)
 				st.runDeployInternal(c, restoreID)
 			})
 		}()
@@ -915,12 +847,10 @@ func (st *State) runDeployInternal(c *ui.Context, restoreInputSourceID string) {
 				st.PendingDeploy.Set(false)
 				st.RollbackCandidateID.Set("")
 				c.Toast("重新部署成功，配置已生效")
-				time.AfterFunc(3*time.Second, func() {
-					c.Post(func() {
-						if st.deployResultGen == resultGen {
-							st.HasDeployResult.Set(false)
-						}
-					})
+				c.After(3*time.Second, func() {
+					if st.deployResultGen == resultGen {
+						st.HasDeployResult.Set(false)
+					}
 				})
 			case rime.DeployNoChange:
 				c.Toast("未检测到编译产物变化，请查看顶部提示")
@@ -1009,16 +939,14 @@ func (st *State) CreateSnapshot(c *ui.Context, typ snapshot.Type, reason string)
 	}()
 }
 
-func (st *State) RestoreSnapshotByID(c *ui.Context, id string, includeUserDB bool) {
+func (st *State) RestoreSnapshotByID(c *ui.Context, id string, opts snapshot.RestoreOptions) {
 	if st.BusyMessage.Peek() != "" {
 		return
 	}
 	st.BusyMessage.Set("正在恢复快照 " + id + "…")
 	paths := st.Paths
 	go func() {
-		res, err := snapshot.Restore(paths, id, snapshot.RestoreOptions{
-			IncludeUserDB: includeUserDB,
-		})
+		res, err := snapshot.Restore(paths, id, opts)
 		snaps, _ := snapshot.List(paths)
 		c.Post(func() {
 			st.BusyMessage.Set("")
@@ -1043,32 +971,47 @@ func (st *State) DeleteSnapshotConfirmed(c *ui.Context) {
 	if target.ID == "" {
 		return
 	}
-	if err := snapshot.Delete(st.Paths, target.ID); err != nil {
-		c.Toast("删除快照失败：" + err.Error())
-		return
-	}
-	if snaps, err := snapshot.List(st.Paths); err == nil {
-		st.Snapshots.Set(snaps)
-	}
-	st.appendLog("删除快照", target.ID, false)
-	c.Toast("已删除快照 " + target.ID)
+	st.cleanSnapshots(c, target.ID)
 }
 
 func (st *State) PruneSnapshots(c *ui.Context) {
-	keep := st.SnapshotKeepCount.Peek()
-	n, err := snapshot.Prune(st.Paths, keep)
-	if err != nil {
-		c.Toast("清理旧快照失败：" + err.Error())
+	st.cleanSnapshots(c, "")
+}
+
+func (st *State) cleanSnapshots(c *ui.Context, id string) {
+	if st.IsBusy() {
 		return
 	}
-	if snaps, err := snapshot.List(st.Paths); err == nil {
-		st.Snapshots.Set(snaps)
-	}
-	if n == 0 {
-		c.Toast(fmt.Sprintf("当前快照数未超过 %d 份，无需清理", keep))
-	} else {
-		c.Toast(fmt.Sprintf("已清理 %d 份旧快照", n))
-	}
+	paths, keep := st.Paths, st.SnapshotKeepCount.Peek()
+	st.BusyMessage.Set("正在清理快照…")
+	go func() {
+		n := 1
+		var err error
+		if id == "" {
+			n, err = snapshot.Prune(paths, keep)
+		} else {
+			err = snapshot.Delete(paths, id)
+		}
+		snaps, listErr := snapshot.List(paths)
+		c.Post(func() {
+			st.BusyMessage.Set("")
+			if listErr == nil {
+				st.Snapshots.Set(snaps)
+			}
+			if err != nil {
+				c.Toast("清理快照失败：" + err.Error())
+				return
+			}
+			if listErr != nil {
+				c.Toast("读取快照失败：" + listErr.Error())
+				return
+			}
+			if id != "" {
+				st.appendLog("删除快照", id, false)
+			}
+			c.Toast(fmt.Sprintf("已清理 %d 份快照", n))
+		})
+	}()
 }
 
 // --- M2: Rime-ice Check / Stage / Apply & Schema List ---
@@ -1080,8 +1023,8 @@ func (st *State) CheckRimeIceUpdate(c *ui.Context) {
 	st.RimeIceChecking.Set(true)
 	paths := st.Paths
 	st.appendLog("git ls-remote "+catalog.RimeIceRepoURL+" HEAD", "正在检查雾凇拼音上游更新…", false)
+	ctx, cancel := context.WithTimeout(st.windowCtx, 15*time.Second)
 	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
 		res := catalog.CheckUpdate(ctx, paths, catalog.RimeIceRepoURL)
 		c.Post(func() {
@@ -1184,12 +1127,10 @@ func (st *State) ConfirmApplyRimeIceUpdate(c *ui.Context) {
 			st.updateReportGen++
 			repGen := st.updateReportGen
 			st.HasUpdateReport.Set(true)
-			time.AfterFunc(3*time.Second, func() {
-				c.Post(func() {
-					if st.updateReportGen == repGen {
-						st.HasUpdateReport.Set(false)
-					}
-				})
+			c.After(3*time.Second, func() {
+				if st.updateReportGen == repGen {
+					st.HasUpdateReport.Set(false)
+				}
 			})
 			st.RollbackCandidateID.Set(rep.SnapshotID)
 			st.PendingDeploy.Set(true)
@@ -1274,22 +1215,24 @@ func (st *State) saveSchemaList(c *ui.Context, schemaIDs []string, force bool) {
 		fp := cfg.DefaultFingerprint
 		expected = &fp
 	}
-	newFP, err := rime.SaveSchemaList(defCustomPath, expected, schemaIDs)
-	if errors.Is(err, rime.ErrExternalModified) {
-		st.promptConflict("default.custom.yaml", func() { st.Refresh(c) }, func() { st.saveSchemaList(c, schemaIDs, true) })
-		return
-	}
-	if err != nil {
-		c.Toast("保存方案列表失败：" + err.Error())
-		return
-	}
-	cfg.DefaultFingerprint = newFP
-	st.InputCfg.Set(cfg)
-	st.PendingDeploy.Set(true)
-	st.recordWatchedMtimes(st.Paths.RimeDir)
-	st.appendLog("Patch default.custom.yaml", "schema_list = ["+strings.Join(schemaIDs, ", ")+"]", false)
-	c.Toast("已更新启用方案顺序（重新部署后生效）")
-	st.Refresh(c)
+	plan, err := rime.PrepareSchemaList(defCustomPath, expected, schemaIDs)
+	st.reviewPatch(c, defCustomPath, plan, err, nil, func(newFP rime.FileFingerprint, err error) {
+		if errors.Is(err, rime.ErrExternalModified) {
+			st.promptConflict("default.custom.yaml", func() { st.Refresh(c) }, func() { st.saveSchemaList(c, schemaIDs, true) })
+			return
+		}
+		if err != nil {
+			c.Toast("保存方案列表失败：" + err.Error())
+			return
+		}
+		cfg.DefaultFingerprint = newFP
+		st.InputCfg.Set(cfg)
+		st.PendingDeploy.Set(true)
+		st.recordWatchedMtimes(st.Paths.RimeDir)
+		st.appendLog("Patch default.custom.yaml", "schema_list = ["+strings.Join(schemaIDs, ", ")+"]", false)
+		c.Toast("已更新启用方案顺序（重新部署后生效）")
+		st.Refresh(c)
+	})
 }
 
 // --- M2: Squirrel Install / Upgrade ---
@@ -1423,10 +1366,8 @@ func (st *State) ChooseSyncDir(c *ui.Context) {
 func (st *State) NavigateToSync(c *ui.Context) {
 	st.Page.Set(PageBackup)
 	st.SyncCardHighlight.Set(true)
-	time.AfterFunc(2*time.Second, func() {
-		c.Post(func() {
-			st.SyncCardHighlight.Set(false)
-		})
+	c.After(2*time.Second, func() {
+		st.SyncCardHighlight.Set(false)
 	})
 }
 
@@ -1468,8 +1409,8 @@ func (st *State) TestSyncBackendConnection(c *ui.Context) {
 	}
 	st.TestingConnection.Set(true)
 	st.appendLog("测试远端同步连接", fmt.Sprintf("类型=%s", cfg.Type), false)
+	ctx, cancel := context.WithTimeout(st.windowCtx, 15*time.Second)
 	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
 		client, err := syncbackend.NewRemoteClient(cfg, creds)
 		if err == nil {
@@ -1488,8 +1429,6 @@ func (st *State) TestSyncBackendConnection(c *ui.Context) {
 	}()
 }
 
-// EnableOrSaveAndSync runs the full one-click sync pipeline for Local, S3, or WebDAV:
-// 1) Validate & save backend config + Keychain secrets -> 2) Auto-snapshot -> 3) Write installation.yaml -> 4) Sync & verify.
 func (st *State) EnableOrSaveAndSync(c *ui.Context, force bool) {
 	if st.BusyMessage.Peek() != "" || st.Deploying.Peek() {
 		return
@@ -1497,7 +1436,7 @@ func (st *State) EnableOrSaveAndSync(c *ui.Context, force bool) {
 	cfg, creds := st.currentSyncBackendConfig()
 	syncDir := strings.TrimSpace(st.SyncDirInput.Peek())
 	if cfg.Type == syncbackend.BackendS3 || cfg.Type == syncbackend.BackendWebDAV {
-		syncDir = syncbackend.StagingDir(st.Paths.AppDir)
+		syncDir = syncbackend.RemoteStagingDir(st.Paths.AppDir, cfg, creds)
 	} else if strings.HasPrefix(syncDir, "~/") && st.Paths.HomeDir != "" {
 		syncDir = filepath.Join(st.Paths.HomeDir, strings.TrimPrefix(syncDir, "~/"))
 	}
@@ -1517,264 +1456,100 @@ func (st *State) EnableOrSaveAndSync(c *ui.Context, force bool) {
 		st.SyncIDInput.Set(instID)
 	}
 
-	var remoteClient syncbackend.RemoteClient
 	if cfg.Type != syncbackend.BackendLocal {
-		var cerr error
-		remoteClient, cerr = syncbackend.NewRemoteClient(cfg, creds)
-		if cerr != nil {
-			c.Toast(cerr.Error())
+		if _, err := syncbackend.NewRemoteClient(cfg, creds); err != nil {
+			c.Toast(err.Error())
 			return
 		}
 	}
-
-	ctx, cancel := context.WithCancel(context.Background())
-	st.busyCancel = cancel
-	st.HasSyncResult.Set(false)
-	st.BusyMessage.Set("正在启用词库同步…")
-	st.SyncStepStatus.Set("步骤 1/3：正在保存同步后端配置与创建快照…")
 	paths := st.Paths
-
-	go func() {
-		defer cancel()
-
-		// Save non-secret config + Keychain credentials
-		if err := syncbackend.SaveConfig(paths.AppDir, cfg); err != nil {
-			c.Post(func() {
-				st.BusyMessage.Set("")
-				st.busyCancel = nil
-				st.SyncStepStatus.Set("")
-				st.SyncResult.Set(rime.SyncResult{Outcome: rime.SyncFailed, Message: "保存同步后端配置失败", Detail: err.Error()})
-				st.HasSyncResult.Set(true)
-			})
-			return
+	st.startSync(c, func() error {
+		if !rime.ValidInstallationID(instID) || !filepath.IsAbs(syncDir) {
+			return errors.New("请检查同步目录绝对路径和设备标识")
 		}
-		if cfg.Type != syncbackend.BackendLocal {
-			if err := syncbackend.SaveCredentials(creds); err != nil {
-				c.Post(func() {
-					st.BusyMessage.Set("")
-					st.busyCancel = nil
-					st.SyncStepStatus.Set("")
-					st.SyncResult.Set(rime.SyncResult{Outcome: rime.SyncFailed, Message: "保存凭证到 macOS 钥匙串失败", Detail: err.Error()})
-					st.HasSyncResult.Set(true)
-				})
-				return
-			}
-		}
-
-		// Auto-snapshot
-		snapInfo, serr := snapshot.Create(paths, snapshot.CreateOptions{
-			Type:    snapshot.TypeConfig,
-			Trigger: snapshot.TriggerAuto,
-			Reason:  "配置同步前",
-		})
-		if serr != nil {
-			c.Post(func() {
-				st.BusyMessage.Set("")
-				st.busyCancel = nil
-				st.SyncStepStatus.Set("")
-				st.SyncResult.Set(rime.SyncResult{Outcome: rime.SyncFailed, Message: "步骤 1/3 失败：创建自动快照失败", Detail: serr.Error()})
-				st.HasSyncResult.Set(true)
-			})
-			return
-		}
-		c.Post(func() {
-			st.appendLog("同步前自动快照", "已创建快照 "+snapInfo.ID, false)
-			st.SyncStepStatus.Set("步骤 2/3：正在写入 installation.yaml…")
-		})
-
-		// Write installation.yaml
 		instPath := filepath.Join(paths.RimeDir, "installation.yaml")
 		var expected *rime.FileFingerprint
 		if !force {
-			if fp, err := rime.ReadFingerprint(instPath); err == nil {
-				expected = &fp
+			fp, err := rime.ReadFingerprint(instPath)
+			if err != nil {
+				return err
+			}
+			expected = &fp
+		}
+		snap, err := snapshot.Create(paths, snapshot.CreateOptions{Type: snapshot.TypeConfig, Trigger: snapshot.TriggerAuto, Reason: "配置同步前"})
+		if err != nil {
+			return fmt.Errorf("创建自动快照失败: %w", err)
+		}
+		c.Post(func() {
+			st.appendLog("同步前自动快照", "已创建快照 "+snap.ID, false)
+			st.SyncStepStatus.Set("正在保存同步配置…")
+		})
+		if cfg.Type != syncbackend.BackendLocal {
+			if err := syncbackend.SaveCredentials(creds); err != nil {
+				return err
 			}
 		}
-		_, werr := rime.SaveSyncSettings(instPath, expected, syncDir, instID)
-		if werr != nil {
-			c.Post(func() {
-				st.BusyMessage.Set("")
-				st.busyCancel = nil
-				st.SyncStepStatus.Set("")
-				if errors.Is(werr, rime.ErrExternalModified) {
-					st.promptConflict("installation.yaml", func() { st.Refresh(c) }, func() { st.EnableOrSaveAndSync(c, true) })
-					return
-				}
-				st.appendLog("保存 installation.yaml", werr.Error(), true)
-				st.SyncResult.Set(rime.SyncResult{Outcome: rime.SyncFailed, Message: "步骤 2/3 失败：写入 installation.yaml 失败", Detail: werr.Error()})
-				st.HasSyncResult.Set(true)
-			})
-			return
+		if _, err := rime.SaveSyncSettings(instPath, expected, syncDir, instID); err != nil {
+			return err
 		}
-
+		if err := syncbackend.SaveConfig(paths.AppDir, cfg); err != nil {
+			return fmt.Errorf("保存同步后端配置失败: %w", err)
+		}
 		c.Post(func() {
 			st.SyncDirty.Set(false)
 			st.recordWatchedMtimes(paths.RimeDir)
 			st.appendLog("保存 installation.yaml", fmt.Sprintf("mode=%s · sync_dir=%s", cfg.Type, rime.ShortPath(syncDir, paths.HomeDir)), false)
-			st.SyncStepStatus.Set("步骤 3/3：正在执行首次同步并验证…")
+			st.SyncStepStatus.Set("正在执行同步并验证…")
 		})
+		return nil
+	})
+}
 
-		var res rime.SyncResult
-		if cfg.Type == syncbackend.BackendLocal {
-			res = rime.RunSync(ctx, paths, rime.SyncOptions{
-				SyncDir:        syncDir,
-				InstallationID: instID,
-			}, func(line string) {
-				c.Post(func() { st.appendLog("Squirrel --sync", line, false) })
-			})
-		} else {
-			summary, rerr := syncbackend.RunRemoteSync(
-				ctx,
-				paths,
-				remoteClient,
-				instID,
-				func(lctx context.Context, staging string) rime.SyncResult {
-					return rime.RunSync(lctx, paths, rime.SyncOptions{
-						SyncDir:        staging,
-						InstallationID: instID,
-					}, func(line string) {
-						c.Post(func() { st.appendLog("Squirrel --sync", line, false) })
-					})
-				},
-				func(msg string) {
-					c.Post(func() { st.SyncStepStatus.Set(msg) })
-				},
-			)
-			if rerr != nil {
-				if errors.Is(rerr, context.Canceled) {
-					res = rime.SyncResult{Outcome: rime.SyncCanceled, Message: "已取消远端同步"}
-				} else {
-					res = rime.SyncResult{Outcome: rime.SyncFailed, Message: "远端同步失败", Detail: rerr.Error()}
-				}
-			} else {
-				res = rime.SyncResult{
-					Outcome: rime.SyncSuccess,
-					Message: "远端双向同步成功",
-					Detail:  fmt.Sprintf("拉取 %d 个文件 · 推送 %d 个文件 · 跳过未变更 %d 个", summary.Pulled, summary.Pushed, summary.Skipped),
-				}
+func (st *State) RunSync(c *ui.Context) {
+	st.startSync(c, nil)
+}
+
+func (st *State) startSync(c *ui.Context, prepare func() error) {
+	if st.IsBusy() {
+		return
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	st.busyCancel = cancel
+	st.HasSyncResult.Set(false)
+	st.BusyMessage.Set("正在同步词库…")
+	if prepare != nil {
+		st.SyncStepStatus.Set("正在创建同步前快照…")
+	}
+	paths := st.Paths
+	go func() {
+		defer cancel()
+		session, err := syncbackend.BeginSync(paths)
+		if err == nil {
+			defer session.Close()
+			if prepare != nil {
+				err = prepare()
 			}
 		}
-
+		var res rime.SyncResult
+		if err != nil {
+			res = rime.SyncResult{Outcome: rime.SyncFailed, Message: "无法开始同步", Detail: err.Error()}
+		} else {
+			res = session.Run(ctx, syncbackend.Manual,
+				func(line string) { c.Post(func() { st.appendLog("Squirrel --sync", line, false) }) },
+				func(msg string) { c.Post(func() { st.SyncStepStatus.Set(msg) }) },
+			)
+		}
 		c.Post(func() {
 			st.BusyMessage.Set("")
 			st.busyCancel = nil
 			st.SyncStepStatus.Set("")
+			if errors.Is(err, rime.ErrExternalModified) {
+				st.promptConflict("installation.yaml", func() { st.Refresh(c) }, func() { st.EnableOrSaveAndSync(c, true) })
+				return
+			}
 			st.setSyncResult(c, res)
 			st.appendLog("词库同步结果", res.Message+" · "+res.Detail, res.Outcome == rime.SyncFailed)
-			switch res.Outcome {
-			case rime.SyncSuccess:
-				c.Toast(res.Message)
-			case rime.SyncNoChange:
-				c.Toast("同步配置已保存，请查看卡片内验证提示")
-			case rime.SyncCanceled:
-				c.Toast("已取消同步")
-			default:
-				c.Toast("同步失败，请查看卡片提示或日志")
-			}
-			st.Refresh(c)
-		})
-	}()
-}
-
-func (st *State) RunSync(c *ui.Context) {
-	if st.BusyMessage.Peek() != "" || st.Deploying.Peek() {
-		return
-	}
-	snap := st.Snapshot.Peek()
-	if !snap.Sync.Configured || snap.Sync.InstallationID == "" {
-		c.Toast("请先启用同步")
-		return
-	}
-	cfg, creds := st.currentSyncBackendConfig()
-	if cfg.Type != syncbackend.BackendLocal {
-		// Remote S3 / WebDAV bidirectional sync
-		client, err := syncbackend.NewRemoteClient(cfg, creds)
-		if err != nil {
-			c.Toast(err.Error())
-			return
-		}
-		ctx, cancel := context.WithCancel(context.Background())
-		st.busyCancel = cancel
-		st.BusyMessage.Set("正在执行远端双向同步…")
-		st.HasSyncResult.Set(false)
-		paths := st.Paths
-		instID := snap.Sync.InstallationID
-
-		go func() {
-			defer cancel()
-			summary, rerr := syncbackend.RunRemoteSync(
-				ctx,
-				paths,
-				client,
-				instID,
-				func(lctx context.Context, staging string) rime.SyncResult {
-					return rime.RunSync(lctx, paths, rime.SyncOptions{
-						SyncDir:        staging,
-						InstallationID: instID,
-					}, func(line string) {
-						c.Post(func() { st.appendLog("Squirrel --sync", line, false) })
-					})
-				},
-				func(msg string) {
-					c.Post(func() { st.SyncStepStatus.Set(msg) })
-				},
-			)
-			c.Post(func() {
-				st.BusyMessage.Set("")
-				st.busyCancel = nil
-				st.SyncStepStatus.Set("")
-				var res rime.SyncResult
-				if rerr != nil {
-					if errors.Is(rerr, context.Canceled) {
-						res = rime.SyncResult{Outcome: rime.SyncCanceled, Message: "已取消远端同步"}
-					} else {
-						res = rime.SyncResult{Outcome: rime.SyncFailed, Message: "远端同步失败", Detail: rerr.Error()}
-					}
-				} else {
-					res = rime.SyncResult{
-						Outcome: rime.SyncSuccess,
-						Message: "远端双向同步成功",
-						Detail:  fmt.Sprintf("拉取 %d 个文件 · 推送 %d 个文件 · 跳过未变更 %d 个", summary.Pulled, summary.Pushed, summary.Skipped),
-					}
-				}
-				st.setSyncResult(c, res)
-				st.appendLog("远端同步结果", res.Message+" · "+res.Detail, res.Outcome == rime.SyncFailed)
-				c.Toast(res.Message)
-				st.Refresh(c)
-			})
-		}()
-		return
-	}
-
-	ctx, cancel := context.WithCancel(context.Background())
-	st.busyCancel = cancel
-	st.BusyMessage.Set("正在执行词库同步并验证同步目录更新…")
-	st.HasSyncResult.Set(false)
-	paths := st.Paths
-
-	go func() {
-		defer cancel()
-		res := rime.RunSync(ctx, paths, rime.SyncOptions{
-			SyncDir:        snap.Sync.SyncDir,
-			InstallationID: snap.Sync.InstallationID,
-		}, func(line string) {
-			c.Post(func() { st.appendLog("Squirrel --sync", line, false) })
-		})
-		c.Post(func() {
-			st.BusyMessage.Set("")
-			st.busyCancel = nil
-			st.setSyncResult(c, res)
-			st.appendLog("词库同步结果", res.Message+" · "+res.Detail, res.Outcome == rime.SyncFailed)
-			switch res.Outcome {
-			case rime.SyncSuccess:
-				c.Toast("词库同步成功")
-			case rime.SyncNoChange:
-				c.Toast("未检测到同步目录变化，请查看提示")
-			case rime.SyncCanceled:
-				c.Toast("已取消同步")
-			default:
-				c.Toast("同步失败，请查看日志")
-			}
+			c.Toast(res.Message)
 			st.Refresh(c)
 		})
 	}()
@@ -1795,25 +1570,27 @@ func (st *State) SavePageSize(c *ui.Context, pageSize int, force bool) {
 		fp := cfg.DefaultFingerprint
 		expected = &fp
 	}
-	newFP, err := rime.PatchFile(cfg.DefaultCustomPath, expected, []rime.PatchOp{
+	plan, err := rime.PreparePatch(cfg.DefaultCustomPath, expected, []rime.PatchOp{
 		rime.SetOp("menu/page_size", pageSize),
 	})
-	if errors.Is(err, rime.ErrExternalModified) {
-		st.promptConflict("default.custom.yaml", func() { st.Refresh(c) }, func() { st.SavePageSize(c, pageSize, true) })
-		return
-	}
-	if err != nil {
-		st.appendLog("写入 default.custom.yaml", err.Error(), true)
-		c.Toast("保存每页候选数失败：" + err.Error())
-		return
-	}
-	cfg.PageSize = pageSize
-	cfg.DefaultFingerprint = newFP
-	st.InputCfg.Set(cfg)
-	st.PendingDeploy.Set(true)
-	st.recordWatchedMtimes(st.Paths.RimeDir)
-	st.appendLog("Patch default.custom.yaml", fmt.Sprintf("menu/page_size = %d", pageSize), false)
-	c.Toast(fmt.Sprintf("已保存每页候选数：%d（重新部署后生效）", pageSize))
+	st.reviewPatch(c, cfg.DefaultCustomPath, plan, err, nil, func(newFP rime.FileFingerprint, err error) {
+		if errors.Is(err, rime.ErrExternalModified) {
+			st.promptConflict("default.custom.yaml", func() { st.Refresh(c) }, func() { st.SavePageSize(c, pageSize, true) })
+			return
+		}
+		if err != nil {
+			st.appendLog("写入 default.custom.yaml", err.Error(), true)
+			c.Toast("保存每页候选数失败：" + err.Error())
+			return
+		}
+		cfg.PageSize = pageSize
+		cfg.DefaultFingerprint = newFP
+		st.InputCfg.Set(cfg)
+		st.PendingDeploy.Set(true)
+		st.recordWatchedMtimes(st.Paths.RimeDir)
+		st.appendLog("Patch default.custom.yaml", fmt.Sprintf("menu/page_size = %d", pageSize), false)
+		c.Toast(fmt.Sprintf("已保存每页候选数：%d（重新部署后生效）", pageSize))
+	})
 }
 
 func (st *State) SaveShiftKey(c *ui.Context, keyName, action string, force bool) {
@@ -1824,29 +1601,31 @@ func (st *State) SaveShiftKey(c *ui.Context, keyName, action string, force bool)
 		expected = &fp
 	}
 	patchKey := "ascii_composer/switch_key/" + keyName
-	newFP, err := rime.PatchFile(cfg.DefaultCustomPath, expected, []rime.PatchOp{
+	plan, err := rime.PreparePatch(cfg.DefaultCustomPath, expected, []rime.PatchOp{
 		rime.SetOp(patchKey, action),
 	})
-	if errors.Is(err, rime.ErrExternalModified) {
-		st.promptConflict("default.custom.yaml", func() { st.Refresh(c) }, func() { st.SaveShiftKey(c, keyName, action, true) })
-		return
-	}
-	if err != nil {
-		st.appendLog("写入 default.custom.yaml", err.Error(), true)
-		c.Toast("保存 Shift 行为失败：" + err.Error())
-		return
-	}
-	if keyName == "Shift_L" {
-		cfg.ShiftL = action
-	} else {
-		cfg.ShiftR = action
-	}
-	cfg.DefaultFingerprint = newFP
-	st.InputCfg.Set(cfg)
-	st.PendingDeploy.Set(true)
-	st.recordWatchedMtimes(st.Paths.RimeDir)
-	st.appendLog("Patch default.custom.yaml", fmt.Sprintf("%s = %s", patchKey, action), false)
-	c.Toast("已保存 " + keyName + " 行为（重新部署后生效）")
+	st.reviewPatch(c, cfg.DefaultCustomPath, plan, err, nil, func(newFP rime.FileFingerprint, err error) {
+		if errors.Is(err, rime.ErrExternalModified) {
+			st.promptConflict("default.custom.yaml", func() { st.Refresh(c) }, func() { st.SaveShiftKey(c, keyName, action, true) })
+			return
+		}
+		if err != nil {
+			st.appendLog("写入 default.custom.yaml", err.Error(), true)
+			c.Toast("保存 Shift 行为失败：" + err.Error())
+			return
+		}
+		if keyName == "Shift_L" {
+			cfg.ShiftL = action
+		} else {
+			cfg.ShiftR = action
+		}
+		cfg.DefaultFingerprint = newFP
+		st.InputCfg.Set(cfg)
+		st.PendingDeploy.Set(true)
+		st.recordWatchedMtimes(st.Paths.RimeDir)
+		st.appendLog("Patch default.custom.yaml", fmt.Sprintf("%s = %s", patchKey, action), false)
+		c.Toast("已保存 " + keyName + " 行为（重新部署后生效）")
+	})
 }
 
 func (st *State) SaveSchemaSwitch(c *ui.Context, index int, expectedName string, resetVal int, force bool) {
@@ -1867,33 +1646,37 @@ func (st *State) SaveSchemaSwitch(c *ui.Context, index int, expectedName string,
 		expected = &fp
 	}
 	patchKey := fmt.Sprintf("switches/@%d/reset", index)
-	newFP, err := rime.PatchFile(cfg.SchemaCustomPath, expected, []rime.PatchOp{
+	plan, err := rime.PreparePatch(cfg.SchemaCustomPath, expected, []rime.PatchOp{
 		rime.SetOp(patchKey, resetVal),
 	})
-	if errors.Is(err, rime.ErrExternalModified) {
-		st.promptConflict(filepath.Base(cfg.SchemaCustomPath), func() { st.Refresh(c) }, func() {
-			st.SaveSchemaSwitch(c, index, expectedName, resetVal, true)
-		})
-		return
-	}
-	if err != nil {
-		st.appendLog("写入 "+filepath.Base(cfg.SchemaCustomPath), err.Error(), true)
-		c.Toast("保存方案开关失败：" + err.Error())
-		return
-	}
-	cfg.SchemaFingerprint = newFP
-	for i := range cfg.Switches {
-		if cfg.Switches[i].Index == index {
-			cfg.Switches[i].EffectiveReset = resetVal
-			cfg.Switches[i].HasOverride = true
-			break
+	st.reviewPatch(c, cfg.SchemaCustomPath, plan, err, func() error {
+		return rime.VerifySwitchIndex(st.Paths.RimeDir, cfg.SchemaID, index, expectedName)
+	}, func(newFP rime.FileFingerprint, err error) {
+		if errors.Is(err, rime.ErrExternalModified) {
+			st.promptConflict(filepath.Base(cfg.SchemaCustomPath), func() { st.Refresh(c) }, func() {
+				st.SaveSchemaSwitch(c, index, expectedName, resetVal, true)
+			})
+			return
 		}
-	}
-	st.InputCfg.Set(cfg)
-	st.PendingDeploy.Set(true)
-	st.recordWatchedMtimes(st.Paths.RimeDir)
-	st.appendLog("Patch "+filepath.Base(cfg.SchemaCustomPath), fmt.Sprintf("%s = %d (%s)", patchKey, resetVal, expectedName), false)
-	c.Toast("已更新开关「" + expectedName + "」（重新部署后生效）")
+		if err != nil {
+			st.appendLog("写入 "+filepath.Base(cfg.SchemaCustomPath), err.Error(), true)
+			c.Toast("保存方案开关失败：" + err.Error())
+			return
+		}
+		cfg.SchemaFingerprint = newFP
+		for i := range cfg.Switches {
+			if cfg.Switches[i].Index == index {
+				cfg.Switches[i].EffectiveReset = resetVal
+				cfg.Switches[i].HasOverride = true
+				break
+			}
+		}
+		st.InputCfg.Set(cfg)
+		st.PendingDeploy.Set(true)
+		st.recordWatchedMtimes(st.Paths.RimeDir)
+		st.appendLog("Patch "+filepath.Base(cfg.SchemaCustomPath), fmt.Sprintf("%s = %d (%s)", patchKey, resetVal, expectedName), false)
+		c.Toast("已更新开关「" + expectedName + "」（重新部署后生效）")
+	})
 }
 
 // --- M1 Custom Phrase Actions ---
@@ -1919,9 +1702,11 @@ func (st *State) SubmitPhraseForm(c *ui.Context, force bool) {
 		return
 	}
 
-	backupLines := make([]rime.PhraseLine, len(doc.Lines))
-	copy(backupLines, doc.Lines)
-
+	oldLines := doc.Lines
+	var oldEntry rime.PhraseLine
+	if editLine >= 0 && editLine < len(doc.Lines) {
+		oldEntry = doc.Lines[editLine]
+	}
 	var err error
 	if editLine >= 0 {
 		err = doc.UpdateEntry(editLine, word, code, weight)
@@ -1929,7 +1714,6 @@ func (st *State) SubmitPhraseForm(c *ui.Context, force bool) {
 		_, err = doc.AddEntry(word, code, weight)
 	}
 	if err != nil {
-		doc.Lines = backupLines
 		c.Toast(err.Error())
 		return
 	}
@@ -1940,9 +1724,12 @@ func (st *State) SubmitPhraseForm(c *ui.Context, force bool) {
 		expected = &fp
 	}
 	if _, err := rime.SavePhraseDoc(doc, expected); err != nil {
-		doc.Lines = backupLines
+		doc.Lines = oldLines
+		if editLine >= 0 {
+			doc.Lines[editLine] = oldEntry
+		}
 		if errors.Is(err, rime.ErrExternalModified) {
-			st.promptConflict(filepath.Base(doc.Path), func() { st.Refresh(c) }, func() { st.SubmitPhraseForm(c, true) })
+			st.promptConflict(filepath.Base(doc.Path), func() { st.reloadPhrases(c) }, func() { st.SubmitPhraseForm(c, true) })
 			return
 		}
 		st.appendLog("保存自定义短语", err.Error(), true)
@@ -1955,7 +1742,7 @@ func (st *State) SubmitPhraseForm(c *ui.Context, force bool) {
 	st.PhraseFormWord.Set("")
 	st.PhraseFormCode.Set("")
 	st.PhraseFormWeight.Set("")
-	st.PhraseEntries.Set(doc.Entries())
+	st.setPhraseEntries(doc.Entries())
 	st.PendingDeploy.Set(true)
 	st.recordWatchedMtimes(st.Paths.RimeDir)
 	st.appendLog("保存 "+filepath.Base(doc.Path), fmt.Sprintf("词条：%s\t%s", word, code), false)
@@ -1968,9 +1755,15 @@ func (st *State) DeletePhraseConfirmed(c *ui.Context, force bool) {
 	if doc == nil {
 		return
 	}
-	backupLines := make([]rime.PhraseLine, len(doc.Lines))
-	copy(backupLines, doc.Lines)
-
+	if target.LineIndex < 0 || target.LineIndex >= len(doc.Lines) {
+		c.Toast("短语已变更，请重新选择")
+		return
+	}
+	removed := doc.Lines[target.LineIndex]
+	if removed.Word != target.Word || removed.Code != target.Code {
+		c.Toast("短语已变更，请重新选择")
+		return
+	}
 	if err := doc.DeleteEntry(target.LineIndex); err != nil {
 		c.Toast(err.Error())
 		return
@@ -1981,21 +1774,23 @@ func (st *State) DeletePhraseConfirmed(c *ui.Context, force bool) {
 		expected = &fp
 	}
 	if _, err := rime.SavePhraseDoc(doc, expected); err != nil {
-		doc.Lines = backupLines
+		doc.Lines = slices.Insert(doc.Lines, target.LineIndex, removed)
 		if errors.Is(err, rime.ErrExternalModified) {
-			st.promptConflict(filepath.Base(doc.Path), func() { st.Refresh(c) }, func() { st.DeletePhraseConfirmed(c, true) })
+			st.promptConflict(filepath.Base(doc.Path), func() { st.reloadPhrases(c) }, func() { st.DeletePhraseConfirmed(c, true) })
 			return
 		}
 		c.Toast("删除短语失败：" + err.Error())
 		return
 	}
-	if st.PhraseEditingLine.Peek() == target.LineIndex {
+	if line := st.PhraseEditingLine.Peek(); line > target.LineIndex {
+		st.PhraseEditingLine.Set(line - 1)
+	} else if line == target.LineIndex {
 		st.PhraseEditingLine.Set(-1)
 		st.PhraseFormWord.Set("")
 		st.PhraseFormCode.Set("")
 		st.PhraseFormWeight.Set("")
 	}
-	st.PhraseEntries.Set(doc.Entries())
+	st.setPhraseEntries(doc.Entries())
 	st.PendingDeploy.Set(true)
 	st.recordWatchedMtimes(st.Paths.RimeDir)
 	st.appendLog("删除短语", fmt.Sprintf("%s (%s)", target.Word, target.Code), false)
@@ -2018,21 +1813,10 @@ func (st *State) ImportBatchPhrases(c *ui.Context, force bool) {
 		return
 	}
 
-	backupLines := make([]rime.PhraseLine, len(doc.Lines))
-	copy(backupLines, doc.Lines)
-
-	added, skipped := 0, 0
-	for _, e := range entries {
-		if doc.FindDuplicate(e.Word, e.Code, -1) >= 0 {
-			skipped++
-			continue
-		}
-		if _, err := doc.AddEntry(e.Word, e.Code, e.Weight); err == nil {
-			added++
-		}
-	}
+	oldLines := doc.Lines
+	added := doc.AppendBatch(entries)
+	skipped := len(entries) - added
 	if added == 0 {
-		doc.Lines = backupLines
 		c.Toast(fmt.Sprintf("未新增短语（%d 条重复已跳过）", skipped))
 		return
 	}
@@ -2043,9 +1827,10 @@ func (st *State) ImportBatchPhrases(c *ui.Context, force bool) {
 		expected = &fp
 	}
 	if _, err := rime.SavePhraseDoc(doc, expected); err != nil {
-		doc.Lines = backupLines
+		clear(doc.Lines[len(oldLines):])
+		doc.Lines = oldLines
 		if errors.Is(err, rime.ErrExternalModified) {
-			st.promptConflict(filepath.Base(doc.Path), func() { st.Refresh(c) }, func() { st.ImportBatchPhrases(c, true) })
+			st.promptConflict(filepath.Base(doc.Path), func() { st.reloadPhrases(c) }, func() { st.ImportBatchPhrases(c, true) })
 			return
 		}
 		c.Toast("批量导入保存失败：" + err.Error())
@@ -2054,7 +1839,7 @@ func (st *State) ImportBatchPhrases(c *ui.Context, force bool) {
 
 	st.BatchImportOpen.Set(false)
 	st.BatchBuf.Reset("")
-	st.PhraseEntries.Set(doc.Entries())
+	st.setPhraseEntries(doc.Entries())
 	st.PendingDeploy.Set(true)
 	st.recordWatchedMtimes(st.Paths.RimeDir)
 	msg := fmt.Sprintf("批量导入完成：新增 %d 条，跳过重复 %d 条", added, skipped)
@@ -2108,42 +1893,41 @@ func (st *State) SaveManagedTheme(c *ui.Context, force bool) {
 	dark := st.DraftDarkPalette.Peek()
 	baseID := st.DraftBaseTheme.Peek()
 
-	// Automatically snapshot configs before applying a managed theme (red-line protection).
-	if snapInfo, snapErr := snapshot.Create(st.Paths, snapshot.CreateOptions{
-		Type:    snapshot.TypeConfig,
-		Trigger: snapshot.TriggerAuto,
-		Reason:  "应用外观主题前",
-	}); snapErr == nil {
-		st.appendLog("自动快照", fmt.Sprintf("已备份当前配置（%s）", snapInfo.ID), false)
-		if snaps, lerr := snapshot.List(st.Paths); lerr == nil {
-			st.Snapshots.Set(snaps)
+	plan, err := rime.PrepareManagedPalettes(cfg.SquirrelCustomPath, expected, light, dark, adj)
+	st.reviewPatch(c, cfg.SquirrelCustomPath, plan, err, func() error {
+		snapInfo, err := snapshot.Create(st.Paths, snapshot.CreateOptions{
+			Type: snapshot.TypeConfig, Trigger: snapshot.TriggerAuto, Reason: "应用外观主题前",
+		})
+		if err != nil {
+			return fmt.Errorf("自动快照失败: %w", err)
 		}
-	}
-
-	newFP, err := rime.ApplyManagedPalettes(cfg.SquirrelCustomPath, expected, light, dark, adj)
-	if errors.Is(err, rime.ErrExternalModified) {
-		st.promptConflict("squirrel.custom.yaml", func() { st.Refresh(c) }, func() { st.SaveManagedTheme(c, true) })
-		return
-	}
-	if err != nil {
-		st.appendLog("保存外观主题", err.Error(), true)
-		c.Toast("保存外观设置失败：" + err.Error())
-		return
-	}
-	cfg.Fingerprint = newFP
-	cfg.UsingManaged = true
-	cfg.BaseThemeID = baseID
-	cfg.LightPalette = light
-	cfg.DarkPalette = dark
-	cfg.ColorScheme = rime.ManagedLightScheme
-	cfg.ColorSchemeDark = rime.ManagedDarkScheme
-	cfg.Adjustments = adj
-	st.AppearanceCfg.Set(cfg)
-	st.AppearanceDirty.Set(false)
-	st.PendingDeploy.Set(true)
-	st.recordWatchedMtimes(st.Paths.RimeDir)
-	st.appendLog("Patch squirrel.custom.yaml", fmt.Sprintf("应用托管主题 %s（字号 %d / 圆角 %d / 间距 %d / %s）", light.Name, adj.FontPoint, adj.CornerRadius, adj.Spacing, adj.CandidateListLayout), false)
-	c.Toast("已保存外观主题（已自动快照，重新部署后生效）")
+		st.appendLog("自动快照", fmt.Sprintf("已备份当前配置（%s）", snapInfo.ID), false)
+		return nil
+	}, func(newFP rime.FileFingerprint, err error) {
+		if errors.Is(err, rime.ErrExternalModified) {
+			st.promptConflict("squirrel.custom.yaml", func() { st.Refresh(c) }, func() { st.SaveManagedTheme(c, true) })
+			return
+		}
+		if err != nil {
+			st.appendLog("保存外观主题", err.Error(), true)
+			c.Toast("保存外观设置失败：" + err.Error())
+			return
+		}
+		cfg.Fingerprint = newFP
+		cfg.UsingManaged = true
+		cfg.BaseThemeID = baseID
+		cfg.LightPalette = light
+		cfg.DarkPalette = dark
+		cfg.ColorScheme = rime.ManagedLightScheme
+		cfg.ColorSchemeDark = rime.ManagedDarkScheme
+		cfg.Adjustments = adj
+		st.AppearanceCfg.Set(cfg)
+		st.AppearanceDirty.Set(false)
+		st.PendingDeploy.Set(true)
+		st.recordWatchedMtimes(st.Paths.RimeDir)
+		st.appendLog("Patch squirrel.custom.yaml", fmt.Sprintf("应用托管主题 %s（字号 %d / 圆角 %d / 间距 %d / %s）", light.Name, adj.FontPoint, adj.CornerRadius, adj.Spacing, adj.CandidateListLayout), false)
+		c.Toast("已保存外观主题（已自动快照，重新部署后生效）")
+	})
 }
 
 func (st *State) ApplyPresetThemeImmediate(c *ui.Context, id string) {
@@ -2246,8 +2030,8 @@ func (st *State) ExtractWallpaperTheme(c *ui.Context) {
 		return
 	}
 	st.WallpaperExtracting.Set(true)
+	ctx, cancel := context.WithTimeout(st.windowCtx, 10*time.Second)
 	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
 		res, err := rime.ExtractDesktopWallpaperPalette(ctx)
 		c.Post(func() {
@@ -2283,27 +2067,29 @@ func (st *State) SwitchToUserScheme(c *ui.Context, slot, schemeID string, force 
 	} else {
 		lightArg = schemeID
 	}
-	newFP, err := rime.SelectUserScheme(cfg.SquirrelCustomPath, expected, lightArg, darkArg)
-	if errors.Is(err, rime.ErrExternalModified) {
-		st.promptConflict("squirrel.custom.yaml", func() { st.Refresh(c) }, func() { st.SwitchToUserScheme(c, slot, schemeID, true) })
-		return
-	}
-	if err != nil {
-		c.Toast("切换自有主题失败：" + err.Error())
-		return
-	}
-	cfg.Fingerprint = newFP
-	if slot == "dark" {
-		cfg.ColorSchemeDark = schemeID
-	} else {
-		cfg.ColorScheme = schemeID
-	}
-	cfg.UsingManaged = cfg.ColorScheme == rime.ManagedLightScheme || cfg.ColorSchemeDark == rime.ManagedDarkScheme
-	st.AppearanceCfg.Set(cfg)
-	st.PendingDeploy.Set(true)
-	st.recordWatchedMtimes(st.Paths.RimeDir)
-	st.appendLog("Patch squirrel.custom.yaml", fmt.Sprintf("切换%s主题为 %s", slotLabel, schemeID), false)
-	c.Toast(fmt.Sprintf("已将%s主题切换为「%s」（重新部署后生效）", slotLabel, schemeID))
+	plan, err := rime.PrepareUserScheme(cfg.SquirrelCustomPath, expected, lightArg, darkArg)
+	st.reviewPatch(c, cfg.SquirrelCustomPath, plan, err, nil, func(newFP rime.FileFingerprint, err error) {
+		if errors.Is(err, rime.ErrExternalModified) {
+			st.promptConflict("squirrel.custom.yaml", func() { st.Refresh(c) }, func() { st.SwitchToUserScheme(c, slot, schemeID, true) })
+			return
+		}
+		if err != nil {
+			c.Toast("切换自有主题失败：" + err.Error())
+			return
+		}
+		cfg.Fingerprint = newFP
+		if slot == "dark" {
+			cfg.ColorSchemeDark = schemeID
+		} else {
+			cfg.ColorScheme = schemeID
+		}
+		cfg.UsingManaged = cfg.ColorScheme == rime.ManagedLightScheme || cfg.ColorSchemeDark == rime.ManagedDarkScheme
+		st.AppearanceCfg.Set(cfg)
+		st.PendingDeploy.Set(true)
+		st.recordWatchedMtimes(st.Paths.RimeDir)
+		st.appendLog("Patch squirrel.custom.yaml", fmt.Sprintf("切换%s主题为 %s", slotLabel, schemeID), false)
+		c.Toast(fmt.Sprintf("已将%s主题切换为「%s」（重新部署后生效）", slotLabel, schemeID))
+	})
 }
 
 func (st *State) SaveAppRule(c *ui.Context, bundleID string, mode rime.AppOptionMode, force bool) {
@@ -2313,22 +2099,48 @@ func (st *State) SaveAppRule(c *ui.Context, bundleID string, mode rime.AppOption
 		fp := cfg.Fingerprint
 		expected = &fp
 	}
-	_, err := rime.SaveAppRule(cfg.SquirrelCustomPath, expected, bundleID, mode)
-	if errors.Is(err, rime.ErrExternalModified) {
-		st.promptConflict("squirrel.custom.yaml", func() { st.Refresh(c) }, func() { st.SaveAppRule(c, bundleID, mode, true) })
-		return
-	}
-	if err != nil {
-		c.Toast("保存 App 规则失败：" + err.Error())
-		return
-	}
-	if reloaded, rerr := rime.ReadAppearanceSettings(st.Paths.RimeDir); rerr == nil {
+	plan, err := rime.PrepareAppRule(cfg.SquirrelCustomPath, expected, bundleID, mode)
+	done := func(_ rime.FileFingerprint, err error) {
+		if errors.Is(err, rime.ErrExternalModified) {
+			st.promptConflict("squirrel.custom.yaml", func() { st.Refresh(c) }, func() { st.SaveAppRule(c, bundleID, mode, true) })
+			return
+		}
+		if err != nil {
+			c.Toast("保存应用规则失败：" + err.Error())
+			return
+		}
+		st.PendingDeploy.Set(true)
+		st.recordWatchedMtimes(st.Paths.RimeDir)
+		reloaded, readErr := rime.ReadAppearanceSettings(st.Paths.RimeDir)
+		if readErr != nil {
+			c.Toast("已写入配置，重新读取失败：" + readErr.Error())
+			st.Refresh(c)
+			return
+		}
 		st.AppearanceCfg.Set(reloaded)
+		if mode == rime.AppModeFollow {
+			st.appendLog("删除应用规则", bundleID, false)
+			c.Toast("已删除 " + bundleID + " 的输入模式规则，重新部署后生效")
+			return
+		}
+		if strings.TrimSpace(st.NewAppBundleID.Peek()) == bundleID {
+			st.NewAppBundleID.Set("")
+		}
+		st.AppRuleTab.Set(0)
+		st.appendLog("Patch squirrel.custom.yaml", fmt.Sprintf("app_options/%s = %s", bundleID, mode), false)
+		c.Toast("已更新应用规则，重新部署后生效")
 	}
-	st.PendingDeploy.Set(true)
-	st.recordWatchedMtimes(st.Paths.RimeDir)
-	st.appendLog("Patch squirrel.custom.yaml", fmt.Sprintf("app_options/%s = %s", bundleID, mode), false)
-	c.Toast("已更新 App 规则（重新部署后生效）")
+	if mode != rime.AppModeFollow || err != nil {
+		st.reviewPatch(c, cfg.SquirrelCustomPath, plan, err, nil, done)
+		return
+	}
+	// Bind confirmation to the exact patch prepared when Delete was clicked.
+	view := &patchReview{name: filepath.Base(cfg.SquirrelCustomPath), deleteRule: bundleID, commit: func() { done(plan.Save()) }}
+	if st.PreviewPatches.Peek() {
+		view.lines = plan.Changes()
+	}
+	st.PatchReview.Set(view)
+	st.PatchReviewOpen.Set(true)
 }
 
 func (st *State) PickAppForRule(c *ui.Context) {
@@ -2370,8 +2182,8 @@ func (st *State) CheckSquirrelUpdate(c *ui.Context) {
 	st.UpdateChecking.Set(true)
 	st.appendLog("HOMEBREW_NO_AUTO_UPDATE=1 brew outdated --cask squirrel-app", "正在检查鼠须管新版…", false)
 
+	ctx, cancel := context.WithTimeout(st.windowCtx, 15*time.Second)
 	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
 		status, latest := rime.CheckSquirrelUpdate(ctx, brewPath)
 		c.Post(func() {
@@ -2518,12 +2330,15 @@ func formatDetectSummary(snap rime.EnvironmentSnapshot, rep doctor.Report) strin
 }
 
 func (st *State) RefreshSystemProxy(c *ui.Context) {
+	ctx := st.beginPageLoad()
 	go func() {
-		sys := runner.DetectSystemProxy(context.Background())
+		sys := runner.DetectSystemProxy(ctx)
 		summary := sys.Summary()
 		if c != nil {
 			c.Post(func() {
-				st.DetectedSystemProxy.Set(summary)
+				if ctx.Err() == nil {
+					st.DetectedSystemProxy.Set(summary)
+				}
 			})
 		}
 	}()
@@ -2594,12 +2409,10 @@ func (st *State) setSyncResult(c *ui.Context, res rime.SyncResult) {
 	gen := st.syncResultGen
 	st.HasSyncResult.Set(true)
 	if res.Outcome == rime.SyncSuccess {
-		time.AfterFunc(3*time.Second, func() {
-			c.Post(func() {
-				if st.syncResultGen == gen {
-					st.HasSyncResult.Set(false)
-				}
-			})
+		c.After(3*time.Second, func() {
+			if st.syncResultGen == gen {
+				st.HasSyncResult.Set(false)
+			}
 		})
 	}
 }

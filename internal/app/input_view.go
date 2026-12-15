@@ -133,6 +133,9 @@ func renderSchemaSwitchRow(st *State, c *ui.Context, sw rime.SchemaSwitch) {
 			if isOn.Peek() {
 				val = 1
 			}
+			if st.PreviewPatches.Peek() {
+				isOn.Set(sw.EffectiveReset == 1)
+			}
 			st.SaveSchemaSwitch(c, sw.Index, sw.Name, val, false)
 		})
 	})

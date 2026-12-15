@@ -2,11 +2,13 @@ package app
 
 import (
 	"fmt"
+	"strings"
 
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 
 	"squirrel-manager/internal/doctor"
+	"squirrel-manager/internal/snapshot"
 )
 
 func schemasView(st *State) {
@@ -61,7 +63,7 @@ func schemasView(st *State) {
 							shortRemote = shortRemote[:7]
 						}
 						ui.Row().Style(subRowStyle, s.Background(accentBg)).Children(func() {
-							ui.Text("发现上游新提交：" + shortRemote + "（点击「更新词库」将先下载到暂存目录并展示变更清单供你确认）。").Style(s.FontSize(12), s.TextColor(accentFg))
+							ui.Text("发现上游新提交："+shortRemote+"（点击「更新词库」将先下载到暂存目录并展示变更清单供你确认）。").Style(s.FontSize(12), s.TextColor(accentFg))
 						})
 					} else {
 						ui.Text("检查结果：当前已是上游最新版本。").Style(mutedText)
@@ -83,7 +85,7 @@ func schemasView(st *State) {
 							if rep.SnapshotID != "" {
 								snapID := rep.SnapshotID
 								ui.Button("回滚到更新前快照").Style(compactBtn).Disabled(st.IsBusy).OnClick(func() {
-									st.RestoreSnapshotByID(c, snapID, false)
+									st.RestoreSnapshotByID(c, snapID, snapshot.RestoreOptions{})
 								})
 							}
 							ui.Button("关闭").Style(compactBtn).OnClick(func() {
@@ -201,6 +203,11 @@ func schemasDialogs(st *State) {
 			ui.Text(fmt.Sprintf("目标提交：%s（%s）· 正式复制前会自动创建配置快照。", newShort, plan.NewDate)).Style(mutedText)
 
 			ui.Column().Style(s.Width(s.Fill), s.Gap(6)).Children(func() {
+				if len(plan.Conflicts) > 0 {
+					names := plan.Conflicts[:min(3, len(plan.Conflicts))]
+					ui.Text(fmt.Sprintf("保留 %d 个本地修改或同名文件，包括 %s。请手动核对这些文件的上游变更。", len(plan.Conflicts), strings.Join(names, "、"))).Style(mutedText, s.TextColor(warnFg))
+				}
+				statRow("跳过内容相同的文件", fmt.Sprintf("%d 个", len(plan.Unchanged)))
 				statRow("新增上游文件", fmt.Sprintf("%d 个", len(plan.Add)))
 				statRow("覆盖上游文件", fmt.Sprintf("%d 个", len(plan.Overwrite)))
 				statRow("删除过期上游文件", fmt.Sprintf("%d 个", len(plan.Delete)))

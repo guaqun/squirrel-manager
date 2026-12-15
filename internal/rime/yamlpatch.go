@@ -77,24 +77,34 @@ func ReadFingerprint(path string) (FileFingerprint, error) {
 		}
 		return FileFingerprint{}, err
 	}
-	data, err := os.ReadFile(target)
+	file, err := os.Open(target)
 	if err != nil {
 		return FileFingerprint{}, err
 	}
-	sum := sha256.Sum256(data)
+	defer file.Close()
+	hash := sha256.New()
+	if _, err := io.Copy(hash, file); err != nil {
+		return FileFingerprint{}, err
+	}
 	return FileFingerprint{
 		Exists:        true,
 		MtimeUnixNano: info.ModTime().UnixNano(),
-		SHA256:        hex.EncodeToString(sum[:]),
+		SHA256:        hex.EncodeToString(hash.Sum(nil)),
 	}, nil
 }
 
 // AtomicWriteFile writes data atomically to path (resolving symlinks first, preserving permissions).
 func AtomicWriteFile(path string, data []byte, perm os.FileMode) error {
-	return atomicWriteFileChecked(path, data, perm, nil)
+	return AtomicWriteFileChecked(path, data, perm, nil)
 }
 
-func atomicWriteFileChecked(path string, data []byte, perm os.FileMode, expected *FileFingerprint) error {
+// AtomicWriteFileChecked checks the target fingerprint immediately before replacement.
+func AtomicWriteFileChecked(path string, data []byte, perm os.FileMode, expected *FileFingerprint) error {
+	return atomicWrite(path, perm, expected, func(w io.Writer) error { _, err := w.Write(data); return err })
+}
+
+// atomicWrite publishes a temporary file only after the writer and the conflict check succeed.
+func atomicWrite(path string, perm os.FileMode, expected *FileFingerprint, write func(io.Writer) error) error {
 	target, err := ResolveWriteTarget(path)
 	if err != nil {
 		return err
@@ -115,7 +125,7 @@ func atomicWriteFileChecked(path string, data []byte, perm os.FileMode, expected
 		_ = tmp.Close()
 		_ = os.Remove(tmpPath)
 	}
-	if _, err := tmp.Write(data); err != nil {
+	if err := write(tmp); err != nil {
 		cleanup()
 		return err
 	}
@@ -177,30 +187,52 @@ func DeleteOp(key string) PatchOp {
 // external modification check -> yaml.Node tree edit (preserving comments, unknown keys, order) ->
 // YAML parse & patch structure validation -> atomic symlink-safe write.
 func PatchFile(path string, expected *FileFingerprint, ops []PatchOp) (FileFingerprint, error) {
-	if expected != nil {
-		cur, err := ReadFingerprint(path)
-		if err != nil {
-			return FileFingerprint{}, err
-		}
-		if !cur.Equals(*expected) {
-			return cur, ErrExternalModified
-		}
-	}
+	return savePrepared(PreparePatch(path, expected, ops))
+}
 
-	target, err := ResolveWriteTarget(path)
+// PreparedPatch keeps preview and commit tied to the same validated bytes.
+type PreparedPatch struct {
+	path              string
+	original, updated []byte
+	expected          FileFingerprint
+}
+
+func savePrepared(p PreparedPatch, err error) (FileFingerprint, error) {
 	if err != nil {
 		return FileFingerprint{}, err
+	}
+	return p.Save()
+}
+
+func (p PreparedPatch) Save() (FileFingerprint, error) {
+	if p.path == "" {
+		return FileFingerprint{}, errors.New("缺少补丁文件路径")
+	}
+	if err := AtomicWriteFileChecked(p.path, p.updated, 0o644, &p.expected); err != nil {
+		return FileFingerprint{}, err
+	}
+	return ReadFingerprint(p.path)
+}
+
+func PreparePatch(path string, expected *FileFingerprint, ops []PatchOp) (PreparedPatch, error) {
+	target, err := ResolveWriteTarget(path)
+	if err != nil {
+		return PreparedPatch{}, err
 	}
 
 	var doc yaml.Node
 	var preservedLeadingComments string
 	raw, rerr := os.ReadFile(target)
-	if rerr != nil {
-		if !os.IsNotExist(rerr) {
-			return FileFingerprint{}, rerr
-		}
-		doc = newEmptyPatchDoc()
-	} else if len(bytes.TrimSpace(raw)) == 0 {
+	current := FileFingerprint{}
+	if rerr == nil {
+		current = FileFingerprint{Exists: true, SHA256: fmt.Sprintf("%x", sha256.Sum256(raw))}
+	} else if !os.IsNotExist(rerr) {
+		return PreparedPatch{}, rerr
+	}
+	if expected != nil && !current.Equals(*expected) {
+		return PreparedPatch{}, ErrExternalModified
+	}
+	if len(bytes.TrimSpace(raw)) == 0 {
 		doc = newEmptyPatchDoc()
 	} else {
 		// Reject multi-document YAML so we never silently drop document 2+.
@@ -211,12 +243,12 @@ func PatchFile(path string, expected *FileFingerprint, ops []PatchOp) (FileFinge
 				preservedLeadingComments = strings.TrimRight(string(raw), "\r\n")
 				doc = newEmptyPatchDoc()
 			} else {
-				return FileFingerprint{}, fmt.Errorf("解析原 YAML 失败，已中止写入: %w", err)
+				return PreparedPatch{}, fmt.Errorf("解析原 YAML 失败，已中止写入: %w", err)
 			}
 		} else {
 			var second yaml.Node
 			if derr := dec.Decode(&second); derr == nil && len(second.Content) > 0 {
-				return FileFingerprint{}, errors.New("检测到多文档 YAML（含多个 --- 分隔块），为避免丢失后续文档已拒绝自动写入")
+				return PreparedPatch{}, errors.New("检测到多文档 YAML（含多个 --- 分隔块），为避免丢失后续文档已拒绝自动写入")
 			}
 			if doc.Kind == 0 || len(doc.Content) == 0 {
 				preservedLeadingComments = strings.TrimRight(string(raw), "\r\n")
@@ -227,7 +259,7 @@ func PatchFile(path string, expected *FileFingerprint, ops []PatchOp) (FileFinge
 
 	patchMap, err := ensurePatchMapping(&doc)
 	if err != nil {
-		return FileFingerprint{}, err
+		return PreparedPatch{}, err
 	}
 	if preservedLeadingComments != "" && len(doc.Content) > 0 && len(doc.Content[0].Content) > 0 {
 		doc.Content[0].Content[0].HeadComment = preservedLeadingComments
@@ -235,7 +267,9 @@ func PatchFile(path string, expected *FileFingerprint, ops []PatchOp) (FileFinge
 
 	for _, op := range ops {
 		if op.Delete {
-			deleteMappingKey(patchMap, op.Key)
+			if !editExistingPath(patchMap, op.Key, nil) && strings.HasPrefix(op.Key, "app_options/") && strings.HasSuffix(op.Key, "/ascii_mode") {
+				return PreparedPatch{}, errors.New("未找到可直接删除的应用规则，请刷新并检查是否使用了 YAML 引用")
+			}
 			continue
 		}
 		var valNode *yaml.Node
@@ -244,7 +278,7 @@ func PatchFile(path string, expected *FileFingerprint, ops []PatchOp) (FileFinge
 		} else {
 			valNode, err = toYAMLNode(op.Value)
 			if err != nil {
-				return FileFingerprint{}, fmt.Errorf("编码配置键 %q 失败: %w", op.Key, err)
+				return PreparedPatch{}, fmt.Errorf("编码配置键 %q 失败: %w", op.Key, err)
 			}
 		}
 		setMappingKey(patchMap, op.Key, valNode)
@@ -255,10 +289,10 @@ func PatchFile(path string, expected *FileFingerprint, ops []PatchOp) (FileFinge
 	enc.SetIndent(2)
 	if err := enc.Encode(&doc); err != nil {
 		_ = enc.Close()
-		return FileFingerprint{}, fmt.Errorf("序列化 YAML 失败: %w", err)
+		return PreparedPatch{}, fmt.Errorf("序列化 YAML 失败: %w", err)
 	}
 	if err := enc.Close(); err != nil {
-		return FileFingerprint{}, err
+		return PreparedPatch{}, err
 	}
 
 	outBytes := buf.Bytes()
@@ -266,16 +300,13 @@ func PatchFile(path string, expected *FileFingerprint, ops []PatchOp) (FileFinge
 	// Validate resulting YAML before writing to disk
 	var checkDoc yaml.Node
 	if err := yaml.Unmarshal(outBytes, &checkDoc); err != nil {
-		return FileFingerprint{}, fmt.Errorf("生成的 YAML 校验失败: %w", err)
+		return PreparedPatch{}, fmt.Errorf("生成的 YAML 校验失败: %w", err)
 	}
 	if line, msg := validatePatchStructure(&checkDoc); msg != "" {
-		return FileFingerprint{}, fmt.Errorf("生成的补丁结构校验失败（第 %d 行）: %s", line, msg)
+		return PreparedPatch{}, fmt.Errorf("生成的补丁结构校验失败（第 %d 行）: %s", line, msg)
 	}
 
-	if err := atomicWriteFileChecked(path, outBytes, 0o644, expected); err != nil {
-		return FileFingerprint{}, err
-	}
-	return ReadFingerprint(path)
+	return PreparedPatch{path: path, original: raw, updated: outBytes, expected: current}, nil
 }
 
 func newEmptyPatchDoc() yaml.Node {
@@ -331,20 +362,9 @@ func ensurePatchMapping(doc *yaml.Node) (*yaml.Node, error) {
 }
 
 func setMappingKey(m *yaml.Node, key string, val *yaml.Node) {
-	// 1. Update flat key in place if it already exists
-	for i := 0; i+1 < len(m.Content); i += 2 {
-		if m.Content[i].Value == key {
-			preserveNodeComments(val, m.Content[i+1])
-			m.Content[i+1] = val
-			return
-		}
-	}
-	// 2. If key is slash-separated and a matching nested path already exists, update it in place
-	//    so we never create conflicting flat + nested entries.
-	if strings.Contains(key, "/") && setNestedMappingKeyIfExists(m, strings.Split(key, "/"), val) {
+	if editExistingPath(m, key, val) {
 		return
 	}
-	// 3. Append new flat key
 	keyNode := &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: key}
 	m.Content = append(m.Content, keyNode, val)
 }
@@ -361,58 +381,37 @@ func preserveNodeComments(dst, src *yaml.Node) {
 	}
 }
 
-func setNestedMappingKeyIfExists(m *yaml.Node, parts []string, val *yaml.Node) bool {
-	if m == nil || m.Kind != yaml.MappingNode || len(parts) == 0 {
+// A Rime path can be flat, nested, or split at any slash. Visit every
+// spelling so deleting a rule cannot reveal another copy of the same override.
+// Only remove a parent when this edit removed its last child.
+func editExistingPath(m *yaml.Node, path string, value *yaml.Node) bool {
+	if m == nil || m.Kind != yaml.MappingNode {
 		return false
 	}
-	for i := 0; i+1 < len(m.Content); i += 2 {
-		if m.Content[i].Value != parts[0] {
-			continue
+	changed := false
+	for i := len(m.Content) - 2; i >= 0; i -= 2 {
+		key, child := m.Content[i].Value, m.Content[i+1]
+		if key == path {
+			changed = true
+			if value != nil {
+				replacement := *value
+				preserveNodeComments(&replacement, child)
+				m.Content[i+1] = &replacement
+				continue
+			}
+		} else {
+			rest, ok := strings.CutPrefix(path, key)
+			if !ok || !strings.HasPrefix(rest, "/") || !editExistingPath(child, rest[1:], value) {
+				continue
+			}
+			changed = true
+			if value != nil || len(child.Content) != 0 {
+				continue
+			}
 		}
-		if len(parts) == 1 {
-			preserveNodeComments(val, m.Content[i+1])
-			m.Content[i+1] = val
-			return true
-		}
-		return setNestedMappingKeyIfExists(m.Content[i+1], parts[1:], val)
+		m.Content = append(m.Content[:i], m.Content[i+2:]...)
 	}
-	return false
-}
-
-func deleteMappingKey(m *yaml.Node, key string) {
-	// 1. Delete flat key if present
-	for i := 0; i+1 < len(m.Content); i += 2 {
-		if m.Content[i].Value == key {
-			m.Content = append(m.Content[:i], m.Content[i+2:]...)
-			break
-		}
-	}
-	// 2. Also delete matching nested path if present (e.g. app_options: {bundle: {ascii_mode: true}})
-	if strings.Contains(key, "/") {
-		deleteNestedMappingKey(m, strings.Split(key, "/"))
-	}
-}
-
-func deleteNestedMappingKey(m *yaml.Node, parts []string) bool {
-	if m == nil || m.Kind != yaml.MappingNode || len(parts) == 0 {
-		return false
-	}
-	for i := 0; i+1 < len(m.Content); i += 2 {
-		if m.Content[i].Value != parts[0] {
-			continue
-		}
-		if len(parts) == 1 {
-			m.Content = append(m.Content[:i], m.Content[i+2:]...)
-			return true
-		}
-		deleted := deleteNestedMappingKey(m.Content[i+1], parts[1:])
-		// Clean up empty intermediate mapping left behind
-		if deleted && m.Content[i+1].Kind == yaml.MappingNode && len(m.Content[i+1].Content) == 0 {
-			m.Content = append(m.Content[:i], m.Content[i+2:]...)
-		}
-		return deleted
-	}
-	return false
+	return changed
 }
 
 func toYAMLNode(v any) (*yaml.Node, error) {
@@ -451,7 +450,7 @@ type InputSettings struct {
 // by merging upstream defaults with *.custom.yaml patch overrides.
 func ReadInputSettings(rimeDir, schemaID, schemaName string) (InputSettings, error) {
 	defCustomPath := filepath.Join(rimeDir, "default.custom.yaml")
-	defFP, err := ReadFingerprint(defCustomPath)
+	defPatch, defFP, err := readPatchMap(defCustomPath)
 	if err != nil {
 		return InputSettings{}, err
 	}
@@ -480,7 +479,7 @@ func ReadInputSettings(rimeDir, schemaID, schemaName string) (InputSettings, err
 	}
 
 	// 2. Overlay default.custom.yaml patch
-	if patchMap, err := readPatchMap(defCustomPath); err == nil && patchMap != nil {
+	if patchMap := defPatch; patchMap != nil {
 		if v, ok := lookupInt(patchMap, "menu/page_size"); ok && v >= 3 && v <= 10 {
 			res.PageSize = v
 		}
@@ -495,7 +494,7 @@ func ReadInputSettings(rimeDir, schemaID, schemaName string) (InputSettings, err
 	// 3. Parse switches from <schemaID>.schema.yaml and overlay <schemaID>.custom.yaml
 	if schemaID != "" {
 		schemaCustomPath := filepath.Join(rimeDir, schemaID+".custom.yaml")
-		scFP, err := ReadFingerprint(schemaCustomPath)
+		patchMap, scFP, err := readPatchMap(schemaCustomPath)
 		if err != nil {
 			return InputSettings{}, err
 		}
@@ -503,7 +502,6 @@ func ReadInputSettings(rimeDir, schemaID, schemaName string) (InputSettings, err
 		res.SchemaFingerprint = scFP
 
 		switches, _ := parseSchemaSwitches(filepath.Join(rimeDir, schemaID+".schema.yaml"))
-		patchMap, _ := readPatchMap(schemaCustomPath)
 		for i := range switches {
 			key := fmt.Sprintf("switches/@%d/reset", switches[i].Index)
 			if v, ok := lookupInt(patchMap, key); ok {
@@ -592,16 +590,29 @@ func readYAMLMap(path string) (map[string]any, error) {
 	return out, nil
 }
 
-func readPatchMap(path string) (map[string]any, error) {
-	m, err := readYAMLMap(path)
-	if err != nil || m == nil {
-		return nil, err
+// Hash the same bytes we parse so external edits between reads cannot pair
+// the displayed values with a different file version.
+func readPatchMap(path string) (map[string]any, FileFingerprint, error) {
+	data, err := os.ReadFile(path)
+	if os.IsNotExist(err) {
+		return nil, FileFingerprint{}, nil
 	}
-	p, ok := m["patch"].(map[string]any)
-	if !ok {
-		return nil, nil
+	if err != nil {
+		return nil, FileFingerprint{}, err
 	}
-	return p, nil
+	fp := FileFingerprint{Exists: true, SHA256: fmt.Sprintf("%x", sha256.Sum256(data))}
+	if info, err := os.Stat(path); err == nil {
+		fp.MtimeUnixNano = info.ModTime().UnixNano()
+	}
+	var doc struct {
+		Patch map[string]any `yaml:"patch"`
+	}
+	// Keep the defaults on invalid YAML. Detection reports syntax errors and
+	// PreparePatch refuses to save an invalid source.
+	if err := yaml.Unmarshal(data, &doc); err != nil {
+		return nil, fp, nil
+	}
+	return doc.Patch, fp, nil
 }
 
 // lookupAny checks flat slash-path key ("a/b/c") first, then nested maps (m["a"]["b"]["c"]).
@@ -672,6 +683,10 @@ func lookupBool(m map[string]any, slashKey string) (bool, bool) {
 // SaveSchemaList writes patch.schema_list to default.custom.yaml via PatchFile.
 // Refuses empty schema list (Section 3.2: at least one schema must remain enabled).
 func SaveSchemaList(defaultCustomPath string, expected *FileFingerprint, schemaIDs []string) (FileFingerprint, error) {
+	return savePrepared(PrepareSchemaList(defaultCustomPath, expected, schemaIDs))
+}
+
+func PrepareSchemaList(defaultCustomPath string, expected *FileFingerprint, schemaIDs []string) (PreparedPatch, error) {
 	var cleaned []string
 	seen := map[string]struct{}{}
 	for _, id := range schemaIDs {
@@ -686,7 +701,7 @@ func SaveSchemaList(defaultCustomPath string, expected *FileFingerprint, schemaI
 		cleaned = append(cleaned, id)
 	}
 	if len(cleaned) == 0 {
-		return FileFingerprint{}, errors.New("至少需要保留一个已启用的输入方案")
+		return PreparedPatch{}, errors.New("至少需要保留一个已启用的输入方案")
 	}
 	seq := &yaml.Node{Kind: yaml.SequenceNode, Tag: "!!seq"}
 	for _, id := range cleaned {
@@ -699,7 +714,7 @@ func SaveSchemaList(defaultCustomPath string, expected *FileFingerprint, schemaI
 			},
 		})
 	}
-	return PatchFile(defaultCustomPath, expected, []PatchOp{
+	return PreparePatch(defaultCustomPath, expected, []PatchOp{
 		SetNodeOp("schema_list", seq),
 	})
 }

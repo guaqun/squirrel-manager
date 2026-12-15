@@ -1,8 +1,9 @@
 package snapshot
 
 import (
+	"bytes"
+	"context"
 	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -53,21 +54,29 @@ type ExcludedEntry struct {
 	Reason  string `json:"reason"`
 }
 
+// UpdateDelta records only files introduced by this update, with the exact
+// content that may be removed on rollback. Older snapshots have no delta.
+type UpdateDelta struct {
+	Added map[string]string `json:"added,omitempty"`
+}
+
 // Info is the persisted metadata stored in APP_DIR/snapshots/<id>/manifest.json.
 type Info struct {
-	ID                  string          `json:"id"`
-	CreatedAt           time.Time       `json:"created_at"`
-	Type                Type            `json:"type"`
-	Trigger             Trigger         `json:"trigger"`
-	Reason              string          `json:"reason"`
-	AppVersion          string          `json:"app_version"`
-	RimeIceCommit       string          `json:"rime_ice_commit,omitempty"`
-	IncludesUserDB      bool            `json:"includes_userdb"`
-	HasUpstreamManifest bool            `json:"has_upstream_manifest"`
-	FileCount           int             `json:"file_count"`
-	TotalBytes          int64           `json:"total_bytes"`
-	Files               []FileEntry     `json:"files"`
-	Excluded            []ExcludedEntry `json:"excluded,omitempty"`
+	ID                     string          `json:"id"`
+	CreatedAt              time.Time       `json:"created_at"`
+	Type                   Type            `json:"type"`
+	Trigger                Trigger         `json:"trigger"`
+	Reason                 string          `json:"reason"`
+	AppVersion             string          `json:"app_version"`
+	RimeIceCommit          string          `json:"rime_ice_commit,omitempty"`
+	IncludesUserDB         bool            `json:"includes_userdb"`
+	Update                 *UpdateDelta    `json:"update,omitempty"`
+	UpstreamManifestSHA256 string          `json:"upstream_manifest_sha256,omitempty"`
+	HasUpstreamManifest    bool            `json:"has_upstream_manifest"`
+	FileCount              int             `json:"file_count"`
+	TotalBytes             int64           `json:"total_bytes"`
+	Files                  []FileEntry     `json:"files"`
+	Excluded               []ExcludedEntry `json:"excluded,omitempty"`
 }
 
 // CreateOptions configures what a snapshot captures.
@@ -76,11 +85,13 @@ type CreateOptions struct {
 	Trigger            Trigger
 	Reason             string
 	RimeIceCommit      string
+	Update             *UpdateDelta
 	ExtraUpstreamPaths []string // Specific upstream files (e.g. overwritten/deleted in an update) to capture for rollback
 }
 
 // RestoreOptions configures snapshot restore behavior.
 type RestoreOptions struct {
+	Preview             *Comparison
 	IncludeUserDB       bool
 	SquirrelRunningFunc func() bool // Optional override for unit tests; defaults to rime.IsSquirrelRunning
 }
@@ -105,10 +116,17 @@ func Create(paths rime.Paths, opts CreateOptions) (Info, error) {
 	}
 
 	now := time.Now()
-	id := fmt.Sprintf("%s-%03d", now.Format("20060102-150405"), now.Nanosecond()/1e6)
-	snapDir := filepath.Join(paths.SnapshotsDir(), id)
+	if err := os.MkdirAll(paths.SnapshotsDir(), 0o755); err != nil {
+		return Info{}, err
+	}
+	snapDir, err := os.MkdirTemp(paths.SnapshotsDir(), now.Format("20060102-150405")+"-")
+	if err != nil {
+		return Info{}, err
+	}
+	id := filepath.Base(snapDir)
 	filesDir := filepath.Join(snapDir, "files")
-	if err := os.MkdirAll(filesDir, 0o755); err != nil {
+	if err := os.Mkdir(filesDir, 0o755); err != nil {
+		_ = os.RemoveAll(snapDir)
 		return Info{}, fmt.Errorf("创建快照目录失败: %w", err)
 	}
 
@@ -118,7 +136,7 @@ func Create(paths rime.Paths, opts CreateOptions) (Info, error) {
 
 	// Load current upstream manifest (if any) so ClassifyPath knows upstream vs unknown
 	var upstreamSet map[string]struct{}
-	var hasUpstreamManifest bool
+	var manifestHash string
 	if mdata, err := os.ReadFile(paths.ManifestPath()); err == nil {
 		var am rime.AppManifest
 		if json.Unmarshal(mdata, &am) == nil {
@@ -130,23 +148,33 @@ func Create(paths rime.Paths, opts CreateOptions) (Info, error) {
 			if opts.RimeIceCommit == "" {
 				opts.RimeIceCommit = am.Commit
 			}
-			if err := rime.AtomicWriteFile(filepath.Join(snapDir, "upstream_manifest.json"), mdata, 0o644); err == nil {
-				hasUpstreamManifest = true
+			if err := rime.AtomicWriteFile(filepath.Join(snapDir, "upstream_manifest.json"), mdata, 0o644); err != nil {
+				cleanupOnErr()
+				return Info{}, err
 			}
+			manifestHash = fmt.Sprintf("%x", sha256.Sum256(mdata))
+		} else if opts.Update != nil {
+			cleanupOnErr()
+			return Info{}, errors.New("上游文件清单损坏，无法创建更新快照")
 		}
+	} else if !os.IsNotExist(err) {
+		cleanupOnErr()
+		return Info{}, err
 	}
 
 	extraSet := rime.NormalizeManifestSet(opts.ExtraUpstreamPaths)
 
 	info := Info{
-		ID:                  id,
-		CreatedAt:           now,
-		Type:                opts.Type,
-		Trigger:             opts.Trigger,
-		Reason:              opts.Reason,
-		AppVersion:          rime.AppVersion,
-		RimeIceCommit:       opts.RimeIceCommit,
-		HasUpstreamManifest: hasUpstreamManifest,
+		ID:                     id,
+		CreatedAt:              now,
+		Type:                   opts.Type,
+		Trigger:                opts.Trigger,
+		Reason:                 opts.Reason,
+		AppVersion:             rime.AppVersion,
+		RimeIceCommit:          opts.RimeIceCommit,
+		HasUpstreamManifest:    manifestHash != "",
+		UpstreamManifestSHA256: manifestHash,
+		Update:                 opts.Update,
 	}
 
 	// Known large upstream dictionary directories (cn_dicts/en_dicts) that should not bloat config snapshots
@@ -167,14 +195,23 @@ func Create(paths rime.Paths, opts CreateOptions) (Info, error) {
 	}
 
 	// Walk RIME_DIR and copy eligible files
-	if st, err := os.Stat(paths.RimeDir); err == nil && st.IsDir() {
-		walkErr := filepath.WalkDir(paths.RimeDir, func(fullPath string, d fs.DirEntry, werr error) error {
+	if st, err := os.Stat(paths.RimeDir); err != nil && !os.IsNotExist(err) {
+		cleanupOnErr()
+		return Info{}, err
+	} else if err == nil && st.IsDir() {
+		root, err := filepath.EvalSymlinks(paths.RimeDir)
+		if err != nil {
+			cleanupOnErr()
+			return Info{}, err
+		}
+		var copier rime.FileCopier
+		walkErr := filepath.WalkDir(root, func(fullPath string, d fs.DirEntry, werr error) error {
 			if werr != nil {
-				return nil
+				return werr
 			}
-			rel, rerr := filepath.Rel(paths.RimeDir, fullPath)
+			rel, rerr := filepath.Rel(root, fullPath)
 			if rerr != nil || rel == "." {
-				return nil
+				return rerr
 			}
 			relSlash := filepath.ToSlash(rel)
 			lowerRel := strings.ToLower(relSlash)
@@ -233,7 +270,7 @@ func Create(paths rime.Paths, opts CreateOptions) (Info, error) {
 				shouldInclude = false
 			}
 
-			if !shouldInclude && isExtra {
+			if !shouldInclude && isExtra && cat != rime.CategoryUserDB && cat != rime.CategoryGenerated {
 				shouldInclude = true
 			}
 
@@ -241,23 +278,19 @@ func Create(paths rime.Paths, opts CreateOptions) (Info, error) {
 				return nil
 			}
 
-			data, err := os.ReadFile(fullPath)
-			if err != nil {
-				return fmt.Errorf("读取待备份文件 %s 失败: %w", relSlash, err)
-			}
 			dstPath := filepath.Join(filesDir, filepath.FromSlash(relSlash))
-			if err := rime.AtomicWriteFile(dstPath, data, 0o644); err != nil {
-				return fmt.Errorf("写入快照文件 %s 失败: %w", relSlash, err)
+			size, hash, err := copier.Copy(fullPath, dstPath, "", nil)
+			if err != nil {
+				return fmt.Errorf("备份文件 %s 失败: %w", relSlash, err)
 			}
-			sum := sha256.Sum256(data)
 			info.Files = append(info.Files, FileEntry{
 				RelPath:  relSlash,
 				Category: cat,
-				Size:     int64(len(data)),
-				SHA256:   hex.EncodeToString(sum[:]),
+				Size:     size,
+				SHA256:   hash,
 			})
 			info.FileCount++
-			info.TotalBytes += int64(len(data))
+			info.TotalBytes += size
 			return nil
 		})
 		if walkErr != nil {
@@ -282,8 +315,36 @@ func Create(paths rime.Paths, opts CreateOptions) (Info, error) {
 	return info, nil
 }
 
-// List returns all valid snapshots in APP_DIR/snapshots sorted newest-first.
+// Load reads the full manifest only for a selected snapshot.
+func Load(paths rime.Paths, id string) (Info, error) {
+	if !isSafeSnapshotID(id) {
+		return Info{}, errors.New("无效的快照 ID")
+	}
+	data, err := os.ReadFile(filepath.Join(paths.SnapshotsDir(), id, "manifest.json"))
+	if err != nil {
+		return Info{}, fmt.Errorf("读取快照清单失败: %w", err)
+	}
+	var info Info
+	if err := json.Unmarshal(data, &info); err != nil {
+		return Info{}, fmt.Errorf("解析快照清单失败: %w", err)
+	}
+	if info.ID != id || info.FileCount != len(info.Files) {
+		return Info{}, errors.New("快照清单不完整或 ID 不匹配")
+	}
+	return info, nil
+}
+
+// List returns newest-first summaries. File hashes, exclusions and update
+// deltas are intentionally left out. Use Load for comparison or details.
 func List(paths rime.Paths) ([]Info, error) {
+	return ListContext(context.Background(), paths)
+}
+
+// ListContext stops scanning manifests when the backup page goes away.
+func ListContext(ctx context.Context, paths rime.Paths) ([]Info, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	entries, err := os.ReadDir(paths.SnapshotsDir())
 	if err != nil {
 		if os.IsNotExist(err) {
@@ -291,19 +352,39 @@ func List(paths rime.Paths) ([]Info, error) {
 		}
 		return nil, err
 	}
-	var out []Info
+	out := make([]Info, 0, len(entries))
+	var buffer bytes.Buffer
 	for _, e := range entries {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		if !e.IsDir() {
 			continue
 		}
 		mpath := filepath.Join(paths.SnapshotsDir(), e.Name(), "manifest.json")
-		data, rerr := os.ReadFile(mpath)
-		if rerr != nil {
+		f, err := os.Open(mpath)
+		if err != nil {
 			continue
 		}
-		var info Info
-		if json.Unmarshal(data, &info) == nil && info.ID != "" {
-			out = append(out, info)
+		buffer.Reset()
+		_, readErr := buffer.ReadFrom(f)
+		_ = f.Close()
+		if readErr != nil {
+			continue
+		}
+		// Skip arrays without allocating one object or string per entry.
+		var row struct {
+			ID             string    `json:"id"`
+			CreatedAt      time.Time `json:"created_at"`
+			Type           Type      `json:"type"`
+			Trigger        Trigger   `json:"trigger"`
+			Reason         string    `json:"reason"`
+			IncludesUserDB bool      `json:"includes_userdb"`
+			FileCount      int       `json:"file_count"`
+			TotalBytes     int64     `json:"total_bytes"`
+		}
+		if json.Unmarshal(buffer.Bytes(), &row) == nil && row.ID == e.Name() && isSafeSnapshotID(row.ID) {
+			out = append(out, Info{ID: row.ID, CreatedAt: row.CreatedAt, Type: row.Type, Trigger: row.Trigger, Reason: row.Reason, IncludesUserDB: row.IncludesUserDB, FileCount: row.FileCount, TotalBytes: row.TotalBytes})
 		}
 	}
 	sort.Slice(out, func(i, j int) bool {
@@ -343,19 +424,14 @@ func Prune(paths rime.Paths, keep int) (int, error) {
 // Always creates an automatic pre-restore snapshot first.
 // Refuses to overwrite *.userdb while Squirrel is running.
 func Restore(paths rime.Paths, id string, opts RestoreOptions) (RestoreResult, error) {
-	if !isSafeSnapshotID(id) {
-		return RestoreResult{}, errors.New("无效的快照 ID")
+	info, err := Load(paths, id)
+	if err != nil {
+		return RestoreResult{}, err
 	}
 	snapDir := filepath.Join(paths.SnapshotsDir(), id)
-	mdata, err := os.ReadFile(filepath.Join(snapDir, "manifest.json"))
-	if err != nil {
-		return RestoreResult{}, fmt.Errorf("读取快照清单失败: %w", err)
+	if preview := opts.Preview; preview != nil && (preview.targetHash != manifestDigest(info) || preview.includeUserDB != opts.IncludeUserDB) {
+		return RestoreResult{}, errors.New("快照或恢复选项已变化，请重新对比")
 	}
-	var info Info
-	if err := json.Unmarshal(mdata, &info); err != nil {
-		return RestoreResult{}, fmt.Errorf("解析快照清单失败: %w", err)
-	}
-
 	if info.IncludesUserDB && opts.IncludeUserDB {
 		checkRunning := opts.SquirrelRunningFunc
 		if checkRunning == nil {
@@ -366,54 +442,150 @@ func Restore(paths rime.Paths, id string, opts RestoreOptions) (RestoreResult, e
 		}
 	}
 
-	// 1. Always take an automatic pre-restore snapshot first (Red Line #3)
+	extra, upstream, err := verifySnapshot(snapDir, info, opts)
+	if err != nil {
+		return RestoreResult{}, err
+	}
+	typ := TypeConfig
+	if info.IncludesUserDB && opts.IncludeUserDB {
+		typ = TypeFull
+	}
+
 	preSnap, err := Create(paths, CreateOptions{
-		Type:    TypeConfig,
-		Trigger: TriggerAuto,
-		Reason:  "恢复前自动快照",
+		Type:               typ,
+		ExtraUpstreamPaths: extra,
+		Trigger:            TriggerAuto,
+		Reason:             "恢复前自动快照",
 	})
 	if err != nil {
 		return RestoreResult{}, fmt.Errorf("恢复前自动快照失败，已中止恢复: %w", err)
 	}
 
-	// 2. Restore files atomically (symlink-safe)
 	filesDir := filepath.Join(snapDir, "files")
-	restored := 0
-	restoredUserDB := false
+	var copier rime.FileCopier
+	result := RestoreResult{PreRestoreSnapshotID: preSnap.ID}
+	if opts.Preview != nil {
+		if err := opts.Preview.checkBackup(preSnap); err != nil {
+			return result, err
+		}
+	}
 	for _, f := range info.Files {
 		if f.Category == rime.CategoryUserDB && !opts.IncludeUserDB {
 			continue
 		}
-		if strings.Contains(f.RelPath, "..") || filepath.IsAbs(f.RelPath) {
+		dst := filepath.Join(paths.RimeDir, filepath.FromSlash(f.RelPath))
+		var expected *rime.FileFingerprint
+		if opts.Preview != nil {
+			fp := opts.Preview.before[f.RelPath]
+			expected = &fp
+		}
+		if _, _, werr := copier.Copy(filepath.Join(filesDir, f.RelPath), dst, f.SHA256, expected); werr != nil {
+			return result, fmt.Errorf("恢复文件 %s 失败: %w", f.RelPath, werr)
+		}
+		result.RestoredFiles++
+		if f.Category == rime.CategoryUserDB {
+			result.RestoredUserDB = true
+		}
+	}
+
+	if info.Update != nil {
+		if err := removeUnchangedAdditions(paths.RimeDir, info.Update.Added, preSnap.Files); err != nil {
+			return result, err
+		}
+	}
+	if info.HasUpstreamManifest {
+		err = rime.AtomicWriteFile(paths.ManifestPath(), upstream, 0o644)
+	} else if info.Update != nil {
+		// First install: there was no manager-owned manifest before the update.
+		err = os.Remove(paths.ManifestPath())
+		if os.IsNotExist(err) {
+			err = nil
+		}
+	}
+	if err != nil {
+		return result, fmt.Errorf("恢复上游文件清单失败: %w", err)
+	}
+
+	return result, nil
+}
+
+func verifySnapshot(snapDir string, info Info, opts RestoreOptions) ([]string, []byte, error) {
+	// Verify all selected files before changing any local file. Recheck each
+	// buffer on the second pass so memory use stays bounded by the largest file.
+	filesDir := filepath.Join(snapDir, "files")
+	var extra []string
+	var copier rime.FileCopier
+	for _, f := range info.Files {
+		category := rime.ClassifyPath(f.RelPath, nil)
+		if !filepath.IsLocal(f.RelPath) || filepath.Clean(f.RelPath) != f.RelPath || f.RelPath == "." || category == rime.CategoryGenerated {
+			return nil, nil, fmt.Errorf("无效快照路径 %q", f.RelPath)
+		}
+		if category == rime.CategoryUserDB {
+			if !info.IncludesUserDB || f.Category != rime.CategoryUserDB {
+				return nil, nil, errors.New("快照词库信息不一致")
+			}
+			if !opts.IncludeUserDB {
+				continue
+			}
+		}
+		size, hash, err := copier.Digest(filepath.Join(filesDir, f.RelPath))
+		if err != nil {
+			return nil, nil, fmt.Errorf("读取快照文件 %s 失败: %w", f.RelPath, err)
+		}
+		if size != f.Size || hash != f.SHA256 {
+			return nil, nil, fmt.Errorf("快照文件 %s 大小或 SHA-256 校验失败", f.RelPath)
+		}
+		extra = append(extra, f.RelPath)
+	}
+	var upstream []byte
+	var err error
+	if info.HasUpstreamManifest {
+		upstream, err = os.ReadFile(filepath.Join(snapDir, "upstream_manifest.json"))
+		var am rime.AppManifest
+		if err != nil || json.Unmarshal(upstream, &am) != nil || (info.UpstreamManifestSHA256 != "" && fmt.Sprintf("%x", sha256.Sum256(upstream)) != info.UpstreamManifestSHA256) {
+			return nil, nil, errors.New("快照中的上游文件清单校验失败")
+		}
+	}
+	if info.Update != nil {
+		for rel := range info.Update.Added {
+			if !validUpdatePath(rel) {
+				return nil, nil, fmt.Errorf("快照中新增文件路径无效 %q", rel)
+			}
+			extra = append(extra, rel)
+		}
+	}
+	return extra, upstream, nil
+}
+
+// Only delete files that were backed up just now and still match the update.
+// A symlink or a user edit after the update always wins.
+func removeUnchangedAdditions(dir string, added map[string]string, backedUp []FileEntry) error {
+	for _, f := range backedUp {
+		if hash, ok := added[f.RelPath]; !ok || hash != f.SHA256 {
 			continue
 		}
-		src := filepath.Join(filesDir, filepath.FromSlash(f.RelPath))
-		data, rerr := os.ReadFile(src)
-		if rerr != nil {
-			return RestoreResult{PreRestoreSnapshotID: preSnap.ID}, fmt.Errorf("读取快照文件 %s 失败: %w", f.RelPath, rerr)
+		path := filepath.Join(dir, f.RelPath)
+		st, err := os.Lstat(path)
+		if os.IsNotExist(err) {
+			continue
 		}
-		dst := filepath.Join(paths.RimeDir, filepath.FromSlash(f.RelPath))
-		if werr := rime.AtomicWriteFile(dst, data, 0o644); werr != nil {
-			return RestoreResult{PreRestoreSnapshotID: preSnap.ID}, fmt.Errorf("恢复文件 %s 失败: %w", f.RelPath, werr)
+		if err != nil {
+			return err
 		}
-		restored++
-		if f.Category == rime.CategoryUserDB {
-			restoredUserDB = true
+		if !st.Mode().IsRegular() {
+			continue
+		}
+		fp, err := rime.ReadFingerprint(path)
+		if err != nil {
+			return err
+		}
+		if fp.Exists && fp.SHA256 == f.SHA256 {
+			if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+				return err
+			}
 		}
 	}
-
-	// 3. Restore APP_DIR/manifest.json if snapshot captured it
-	if info.HasUpstreamManifest {
-		if um, rerr := os.ReadFile(filepath.Join(snapDir, "upstream_manifest.json")); rerr == nil {
-			_ = rime.AtomicWriteFile(paths.ManifestPath(), um, 0o644)
-		}
-	}
-
-	return RestoreResult{
-		PreRestoreSnapshotID: preSnap.ID,
-		RestoredFiles:        restored,
-		RestoredUserDB:       restoredUserDB,
-	}, nil
+	return nil
 }
 
 func isSafeSnapshotID(id string) bool {
@@ -421,4 +593,11 @@ func isSafeSnapshotID(id string) bool {
 		return false
 	}
 	return !strings.ContainsAny(id, `/\`) && !strings.Contains(id, "..")
+}
+
+func validUpdatePath(rel string) bool {
+	if !filepath.IsLocal(rel) || filepath.Clean(rel) != rel || strings.HasPrefix(strings.ToLower(rel), ".git") {
+		return false
+	}
+	return rime.CanDelete(rime.ClassifyPath(rel, rime.NormalizeManifestSet([]string{rel})))
 }

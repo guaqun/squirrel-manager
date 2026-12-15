@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 
@@ -27,11 +28,12 @@ const (
 
 // SyncResult holds the outcome of a manual Rime sync run.
 type SyncResult struct {
-	Outcome SyncOutcome
-	Message string
-	Detail  string
-	LogTail string
-	Elapsed time.Duration
+	ChangedFiles []string
+	Outcome      SyncOutcome
+	Message      string
+	Detail       string
+	LogTail      string
+	Elapsed      time.Duration
 }
 
 // SyncOptions allows tuning poll timings and injecting a test sync hook.
@@ -41,6 +43,10 @@ type SyncOptions struct {
 	PollInterval   time.Duration
 	PollTimeout    time.Duration
 	SyncFunc       func(ctx context.Context) error
+}
+
+func ValidInstallationID(id string) bool {
+	return isSafeBasename(id) && !strings.ContainsAny(id, " \t\r\n")
 }
 
 // SaveSyncSettings updates ONLY top-level `sync_dir` and `installation_id` in installation.yaml
@@ -57,7 +63,7 @@ func SaveSyncSettings(installationYAMLPath string, expected *FileFingerprint, sy
 	if installationID == "" {
 		return FileFingerprint{}, errors.New("设备标识（installation_id）不能为空")
 	}
-	if strings.ContainsAny(installationID, `/\ `) || strings.Contains(installationID, "..") {
+	if !ValidInstallationID(installationID) {
 		return FileFingerprint{}, errors.New("设备标识不能包含斜杠、空格或 ..")
 	}
 
@@ -138,7 +144,7 @@ func SaveSyncSettings(installationYAMLPath string, expected *FileFingerprint, sy
 		return FileFingerprint{}, fmt.Errorf("生成的 installation.yaml 校验失败: %w", err)
 	}
 
-	if err := atomicWriteFileChecked(installationYAMLPath, outBytes, 0o644, expected); err != nil {
+	if err := AtomicWriteFileChecked(installationYAMLPath, outBytes, 0o644, expected); err != nil {
 		return FileFingerprint{}, err
 	}
 	return ReadFingerprint(installationYAMLPath)
@@ -153,7 +159,7 @@ type syncFileState struct {
 // that <sync_dir>/<installation_id>/ updates within PollTimeout (default 30s).
 func RunSync(ctx context.Context, paths Paths, opts SyncOptions, onLine func(string)) SyncResult {
 	start := time.Now()
-	if strings.TrimSpace(opts.SyncDir) == "" || strings.TrimSpace(opts.InstallationID) == "" {
+	if strings.TrimSpace(opts.SyncDir) == "" || !ValidInstallationID(opts.InstallationID) {
 		return SyncResult{
 			Outcome: SyncFailed,
 			Message: "尚未配置同步目录或设备标识",
@@ -256,12 +262,13 @@ func RunSync(ctx context.Context, paths Paths, opts SyncOptions, onLine func(str
 		}
 
 		afterSync := snapshotDirFiles(targetDir)
-		if syncSnapshotChanged(beforeSync, afterSync) {
+		if files := changedSyncFiles(beforeSync, afterSync); len(files) > 0 {
 			return SyncResult{
-				Outcome: SyncSuccess,
-				Message: "词库同步成功",
-				Detail:  fmt.Sprintf("已同步至 %s（耗时 %.1f 秒）", ShortPath(opts.SyncDir, paths.HomeDir), time.Since(start).Seconds()),
-				Elapsed: time.Since(start),
+				ChangedFiles: files,
+				Outcome:      SyncSuccess,
+				Message:      "词库同步成功",
+				Detail:       fmt.Sprintf("已同步至 %s（耗时 %.1f 秒）", ShortPath(opts.SyncDir, paths.HomeDir), time.Since(start).Seconds()),
+				Elapsed:      time.Since(start),
 			}
 		}
 
@@ -308,17 +315,15 @@ func snapshotDirFiles(dir string) map[string]syncFileState {
 	return out
 }
 
-func syncSnapshotChanged(before, after map[string]syncFileState) bool {
-	if len(after) == 0 {
-		return false
-	}
+func changedSyncFiles(before, after map[string]syncFileState) []string {
+	var names []string
 	for name, a := range after {
-		b, existed := before[name]
-		if !existed || a.MtimeNano != b.MtimeNano || a.Size != b.Size {
-			return true
+		if b, existed := before[name]; !existed || a != b {
+			names = append(names, name)
 		}
 	}
-	return false
+	sort.Strings(names)
+	return names
 }
 
 // SyncDeviceBackup describes another device's subdirectory found inside sync_dir,

@@ -1,12 +1,14 @@
 package app
 
 import (
+	"context"
 	"fmt"
 
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 
 	"squirrel-manager/internal/rime"
+	"squirrel-manager/internal/snapshot"
 )
 
 // View returns the root view function for mygo.WindowOptions.Content.
@@ -33,8 +35,9 @@ func View(st *State) func() {
 		ui.Shortcut(ui.Cmd, ui.KeyD, func() { st.RunDeploy(c) })
 
 		// Initial fast local detection + external file watcher
-		st.Refresh(c)
+		st.watchWindow(c)
 		ui.OnCleanup(st.StartConfigWatcher(c))
+		st.watchPage(c)
 
 		ui.Row().Style(rootRow).Children(func() {
 			sidebarPanel(st)
@@ -93,7 +96,7 @@ func View(st *State) func() {
 								if res.Outcome == rime.DeployFailed {
 									if rbID := st.RollbackCandidateID.Get(); rbID != "" {
 										ui.PrimaryButton("一键回滚到更新前快照").Style(compactBtn).OnClick(func() {
-											st.RestoreSnapshotByID(c, rbID, false)
+											st.RestoreSnapshotByID(c, rbID, snapshot.RestoreOptions{})
 										})
 									}
 								}
@@ -120,13 +123,29 @@ func View(st *State) func() {
 						case PageInput:
 							inputView(st)
 						case PagePhrases:
-							phrasesView(st)
+							ui.Dynamic(func() {
+								if msg := st.PhraseLoadError.Get(); msg != "" {
+									ui.Text(msg)
+									return
+								}
+								if st.PhraseDoc.Get() == nil {
+									ui.Text("正在读取短语…")
+									return
+								}
+								phrasesView(st)
+							})
 						case PageAppearance:
 							appearanceView(st)
 						case PageAppRules:
 							appRulesView(st)
 						case PageBackup:
-							backupView(st)
+							ui.Dynamic(func() {
+								if !st.BackupReady.Get() {
+									ui.Text("正在读取备份与同步设置…")
+									return
+								}
+								backupView(st)
+							})
 						case PageSettings:
 							settingsView(st)
 						default:
@@ -142,6 +161,7 @@ func View(st *State) func() {
 		// Dialogs
 		activityLogDialog(st)
 		externalConflictDialog(st)
+		patchReviewDialog(st)
 		phraseDialogs(st)
 		schemasDialogs(st)
 		backupDialogs(st)
@@ -212,9 +232,9 @@ func sidebarPanel(st *State) {
 	ui.Column().Style(sidebarCol).Children(func() {
 		// Top brand header: crisp app icon + name only (version stays in footer)
 		ui.Row().Style(s.Width(s.Fill), s.Padding(14, 14, 10, 14), s.Align(s.Center), s.Gap(10)).Children(func() {
-			if st.AppIconImg != nil {
-				icon := st.AppIconImg
-				ui.Image(func() ui.ImageSource { return icon }).Style(s.Width(28), s.Height(28), s.Radius(7))
+			if load := st.sidebarIcon; load != nil {
+				icon := ui.NewAsync(nil, func(context.Context, bool) (ui.ImageSource, error) { return load(), nil })
+				ui.Image(icon.Get).Style(s.Width(28), s.Height(28), s.Radius(7))
 			}
 			ui.Text(rime.AppName).Style(s.FontSize(16), s.FontWeight(s.Bold), s.TextColor(s.Palette.Text))
 		})
@@ -248,8 +268,8 @@ func sidebarPanel(st *State) {
 			sidebarNavItem(st, PageInput, "键", navPurple, "输入设置", "输入设置 (⌘3)", nil)
 
 			sidebarNavItem(st, PagePhrases, "语", navCyan, "我的词", "自定义短语 (⌘4)", func() {
-				ui.Show(func() bool { return len(st.PhraseEntries.Get()) > 0 }, func() {
-					ui.Badge(func() string { return fmt.Sprint(len(st.PhraseEntries.Get())) })
+				ui.Show(func() bool { return st.Snapshot.Get().Phrases.Count > 0 }, func() {
+					ui.Badge(func() string { return fmt.Sprint(st.Snapshot.Get().Phrases.Count) })
 				})
 			})
 
@@ -277,7 +297,7 @@ func sidebarPanel(st *State) {
 			ui.Segmented(st.ThemeMode, "自动", "浅色", "深色").FillEqually().Label("外观主题")
 
 			ui.Row().Style(s.Width(s.Fill), s.Padding(2, 4, 0, 4), s.Align(s.Center), s.Justify(s.End)).Children(func() {
-				ui.Text("v" + rime.AppVersion).Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted))
+				ui.Text("v"+rime.AppVersion).Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted))
 			})
 		})
 	})

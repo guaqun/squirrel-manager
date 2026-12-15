@@ -1,8 +1,10 @@
 package app
 
 import (
+	"context"
+	"fmt"
+	"slices"
 	"strings"
-	"sync"
 	"unicode/utf8"
 
 	s "github.com/egoist/mygo/style"
@@ -11,93 +13,72 @@ import (
 	"squirrel-manager/internal/rime"
 )
 
-type cachedAppIconUI struct {
-	name string
-	img  ui.ImageSource
+// Each mounted rules page holds at most 1 MiB of cached 64×64 RGBA pixels.
+// Rows keep their own displayed image until the virtual list releases them.
+const ruleIconLimit = 64
+
+type ruleIcon struct {
+	id, name string
+	img      ui.ImageSource
 }
 
-var (
-	appIconUIMu    sync.RWMutex
-	appIconUICache = map[string]cachedAppIconUI{}
-	appIconLoading = map[string]bool{}
-)
+type ruleIcons struct {
+	entries [ruleIconLimit]ruleIcon
+	next    int
+}
 
-// PreloadAppIcons resolves macOS app icons & localized names asynchronously in a background goroutine
-// so opening the App Rules page never blocks the UI thread.
-func (st *State) PreloadAppIcons(c *ui.Context, rules []rime.AppOptionRule) {
-	seen := map[string]struct{}{}
-	var todo []string
-	addIfNeeded := func(bid string) {
-		bid = strings.TrimSpace(bid)
-		if bid == "" {
-			return
-		}
-		if _, dup := seen[bid]; dup {
-			return
-		}
-		seen[bid] = struct{}{}
-		appIconUIMu.RLock()
-		_, cached := appIconUICache[bid]
-		loading := appIconLoading[bid]
-		appIconUIMu.RUnlock()
-		if !cached && !loading {
-			todo = append(todo, bid)
+func (cache *ruleIcons) remember(icon ruleIcon) {
+	cache.entries[cache.next] = icon
+	cache.next = (cache.next + 1) % len(cache.entries)
+}
+
+// The cache belongs to the UI thread. MyGo cancels queued lookups as rows
+// disappear. Serialize AppKit work even across rapid page switches.
+func (cache *ruleIcons) forRow(st *State, id string) func() ruleIcon {
+	for _, icon := range cache.entries {
+		if icon.id == id {
+			return func() ruleIcon { return icon }
 		}
 	}
-	for _, pa := range rime.PresetApps() {
-		addIfNeeded(pa.BundleID)
-	}
-	for _, r := range rules {
-		addIfNeeded(r.BundleID)
-	}
-	if len(todo) == 0 {
-		return
-	}
-
-	appIconUIMu.Lock()
-	for _, bid := range todo {
-		appIconLoading[bid] = true
-	}
-	appIconUIMu.Unlock()
-
-	go func() {
-		updated := false
-		for _, bid := range todo {
-			meta := rime.ResolveAppMeta(bid)
-			var decoded ui.ImageSource
-			if len(meta.IconPNG) > 0 {
-				if src, err := ui.DecodeImage(meta.IconPNG); err == nil {
-					decoded = src
-				}
+	result := ui.NewSignal(ruleIcon{})
+	slot, resolve := st.iconSlot, st.resolveIcon
+	lookup := ui.NewAsync(func() string { return id }, func(ctx context.Context, key string) (ruleIcon, error) {
+		select {
+		case slot <- struct{}{}:
+			defer func() { <-slot }()
+		case <-ctx.Done():
+			return ruleIcon{}, nil
+		}
+		if ctx.Err() != nil {
+			return ruleIcon{}, nil
+		}
+		meta := resolve(key)
+		icon := ruleIcon{id: key, name: meta.Name}
+		if ctx.Err() == nil && len(meta.IconPNG) > 0 {
+			if bitmap, err := ui.DecodeBitmapScaled(meta.IconPNG, 64); err == nil {
+				icon.img = bitmap
 			}
-			appIconUIMu.Lock()
-			appIconUICache[bid] = cachedAppIconUI{name: meta.Name, img: decoded}
-			delete(appIconLoading, bid)
-			appIconUIMu.Unlock()
-			updated = true
 		}
-		if updated && c != nil {
-			c.Post(func() {
-				st.AppIconsVer.Set(st.AppIconsVer.Peek() + 1)
-			})
-		}
-	}()
+		return icon, nil
+	})
+	ui.Watch(lookup.Get, func(icon, _ ruleIcon) {
+		cache.remember(icon)
+		result.Set(icon)
+	})
+	return result.Get
 }
 
-// lookupCachedAppIconUI is a non-blocking cache lookup (0ms) used during UI rendering.
-func lookupCachedAppIconUI(bundleID, fallbackName string) (displayName string, img ui.ImageSource) {
-	appIconUIMu.RLock()
-	cached, ok := appIconUICache[bundleID]
-	appIconUIMu.RUnlock()
-
-	displayName = fallbackName
-	if ok && cached.name != "" && (displayName == "" || displayName == bundleID) {
-		displayName = cached.name
+// Suggestions are not saved rules. A deleted preset can be added again here.
+func suggestedApps(rules []rime.AppOptionRule) []rime.AppOptionRule {
+	presets := rime.PresetApps()
+	rows := make([]rime.AppOptionRule, 0, len(presets))
+	for _, preset := range presets {
+		if slices.ContainsFunc(rules, func(r rime.AppOptionRule) bool { return r.BundleID == preset.BundleID }) {
+			continue
+		}
+		rows = append(rows, rime.AppOptionRule{BundleID: preset.BundleID, AppName: preset.Name, Mode: rime.AppModeFollow})
 	}
-	if displayName == "" {
-		displayName = bundleID
-	}
-	return displayName, cached.img
+	return rows
 }
 
 func appMonogram(name, bundleID string) (string, s.Color) {
@@ -123,7 +104,8 @@ func appMonogram(name, bundleID string) (string, s.Color) {
 func appRulesView(st *State) {
 	c := ui.Current()
 
-	ui.ScrollView().Style(s.Width(s.Fill), s.Grow(1), s.Padding(16, 24, 24, 24), s.Gap(16)).Children(func() {
+	icons := &ruleIcons{}
+	ui.Column().Style(s.Width(s.Fill), s.Grow(1), s.MinHeight(0), s.Padding(16, 24, 24, 24), s.Gap(16)).Children(func() {
 		// Quick add bar
 		ui.Column().Style(cardStyle).Children(func() {
 			ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(8)).Children(func() {
@@ -148,71 +130,74 @@ func appRulesView(st *State) {
 						mode = rime.AppModeChinese
 					}
 					st.SaveAppRule(c, bid, mode, false)
-					st.NewAppBundleID.Set("")
-					st.PreloadAppIcons(c, []rime.AppOptionRule{{BundleID: bid}})
 				})
 			})
 		})
 
-		// App rules list
-		ui.Column().Style(cardStyle).Children(func() {
-			ui.Dynamic(func() {
-				cfg := st.AppearanceCfg.Get()
-				_ = st.AppIconsVer.Get()
-				ruleByID := map[string]rime.AppOptionMode{}
-				for _, r := range cfg.AppRules {
-					ruleByID[r.BundleID] = r.Mode
+		ui.Column().Style(cardStyle, s.Grow(1), s.MinHeight(0)).Children(func() {
+			rows := ui.NewMemoFunc(func() []rime.AppOptionRule {
+				rules := st.AppearanceCfg.Get().AppRules
+				if st.AppRuleTab.Get() == 1 {
+					return suggestedApps(rules)
 				}
-
-				ui.Column().Style(s.Width(s.Fill), s.Gap(6)).Children(func() {
-					for _, pa := range rime.PresetApps() {
-						preset := pa
-						curMode, has := ruleByID[preset.BundleID]
-						if !has {
-							curMode = rime.AppModeFollow
-						}
-						renderAppRuleRow(st, c, preset.Name, preset.BundleID, curMode)
+				return rules
+			}, slices.Equal[[]rime.AppOptionRule])
+			ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(10)).Children(func() {
+				ui.Segmented(st.AppRuleTab, "已设置", "常用应用")
+				ui.Text(func() string {
+					if st.AppRuleTab.Get() == 1 {
+						return "选择默认中英文即可添加规则"
 					}
-
-					presetSet := map[string]struct{}{}
-					for _, pa := range rime.PresetApps() {
-						presetSet[pa.BundleID] = struct{}{}
-					}
-					for _, r := range cfg.AppRules {
-						if _, ok := presetSet[r.BundleID]; ok {
-							continue
-						}
-						renderAppRuleRow(st, c, r.AppName, r.BundleID, r.Mode)
-					}
-				})
+					return fmt.Sprintf("共 %d 条规则", len(rows.Get()))
+				}).Style(mutedText)
 			})
+			ui.Show(func() bool { return len(rows.Get()) == 0 }, func() {
+				ui.Text(func() string {
+					if st.AppRuleTab.Get() == 1 {
+						return "常用应用均已设置。"
+					}
+					return "暂无应用规则。可在上方添加，或从「常用应用」中选择。"
+				}).Style(mutedText)
+			})
+			ui.List(rows, func(rule rime.AppOptionRule) string { return rule.BundleID }, func(rule rime.AppOptionRule, _ ui.ListRow) {
+				renderAppRuleRow(st, c, rule, icons.forRow(st, rule.BundleID))
+			}).RowHeight(56).Style(s.Width(s.Fill), s.Grow(1), s.MinHeight(0))
 		})
 	})
 }
 
-func renderAppRuleRow(st *State, c *ui.Context, name, bundleID string, curMode rime.AppOptionMode) {
-	displayName, iconImg := lookupCachedAppIconUI(bundleID, name)
-
+func renderAppRuleRow(st *State, c *ui.Context, rule rime.AppOptionRule, icon func() ruleIcon) {
+	bundleID, curMode := rule.BundleID, rule.Mode
 	ui.Row().Style(subRowStyle).Children(func() {
-		ui.Row().Style(s.Align(s.Center), s.Gap(10), s.Grow(1)).Tooltip(bundleID).Children(func() {
-			if iconImg != nil {
-				src := iconImg
-				ui.Image(func() ui.ImageSource { return src }).Style(s.Width(30), s.Height(30), s.Radius(7))
-			} else {
-				ch, bg := appMonogram(displayName, bundleID)
-				ui.Row().Style(
-					s.Width(30),
-					s.Height(30),
-					s.Radius(7),
-					s.Align(s.Center),
-					s.Justify(s.Center),
-					s.Background(bg),
-				).Children(func() {
-					ui.Text(ch).Style(s.FontSize(13), s.FontWeight(s.Semibold), s.TextColor(s.Hex("#FFFFFF")))
-				})
-			}
+		ui.Row().Style(s.Align(s.Center), s.Gap(10), s.Grow(1), s.MinWidth(0)).Tooltip(bundleID).Children(func() {
+			ui.Dynamic(func() {
+				data := icon()
+				displayName := rule.AppName
+				if displayName == "" || displayName == bundleID {
+					displayName = data.name
+					if displayName == "" {
+						displayName = bundleID
+					}
+				}
+				if data.img != nil {
+					src := data.img
+					ui.Image(func() ui.ImageSource { return src }).Style(s.Width(30), s.Height(30), s.Radius(7))
+				} else {
+					ch, bg := appMonogram(displayName, bundleID)
+					ui.Row().Style(
+						s.Width(30),
+						s.Height(30),
+						s.Radius(7),
+						s.Align(s.Center),
+						s.Justify(s.Center),
+						s.Background(bg),
+					).Children(func() {
+						ui.Text(ch).Style(s.FontSize(13), s.FontWeight(s.Semibold), s.TextColor(s.Hex("#FFFFFF")))
+					})
+				}
 
-			ui.Text(displayName).Style(s.FontSize(13), s.FontWeight(s.Medium))
+				ui.Text(displayName).Style(s.FontSize(13), s.FontWeight(s.Medium), s.MinWidth(0), s.SingleLine(true))
+			})
 		})
 		ui.Row().Style(s.Align(s.Center), s.Gap(6)).Children(func() {
 			modeBtn := func(title string, mode rime.AppOptionMode) {
@@ -229,7 +214,11 @@ func renderAppRuleRow(st *State, c *ui.Context, name, bundleID string, curMode r
 			}
 			modeBtn("默认英文", rime.AppModeEnglish)
 			modeBtn("默认中文", rime.AppModeChinese)
-			modeBtn("跟随全局", rime.AppModeFollow)
+			if curMode != rime.AppModeFollow {
+				ui.Button("删除").Style(compactBtn, s.TextColor(s.Palette.Danger)).Tooltip("删除此应用的默认中英文设置").Disabled(st.IsBusy).OnClick(func() {
+					st.SaveAppRule(c, bundleID, rime.AppModeFollow, false)
+				})
+			}
 		})
 	})
 }

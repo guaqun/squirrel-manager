@@ -206,7 +206,7 @@ func (w *WebDAVClient) List(ctx context.Context) ([]RemoteObject, error) {
 		}
 		subEntries, serr := w.propfindDepth1(ctx, entry.obj.RelPath)
 		if serr != nil {
-			continue
+			return nil, fmt.Errorf("列举 WebDAV 设备目录 %s 失败: %w", entry.obj.RelPath, serr)
 		}
 		for _, se := range subEntries {
 			if !se.isDir {

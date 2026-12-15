@@ -1,7 +1,9 @@
 package syncbackend
 
 import (
+	"crypto/sha256"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -58,31 +60,58 @@ func ConfigPath(appDir string) string {
 	return filepath.Join(appDir, "sync-backend.json")
 }
 
-// StagingDir returns APP_DIR/sync-staging, used as Rime's sync_dir when S3 or WebDAV is active.
-func StagingDir(appDir string) string {
+// Legacy installations keep their existing sync_dir until settings are saved again.
+func legacyStagingDir(appDir string) string {
 	return filepath.Join(appDir, "sync-staging")
 }
 
-// StatePath returns APP_DIR/sync-state.json for ETag/hash incremental diff tracking.
-func StatePath(appDir string) string {
-	return filepath.Join(appDir, "sync-state.json")
+// RemoteStagingDir isolates both Rime's merge input and the adjacent hash cache.
+// Hash only the destination and account identity, never the password or secret key.
+func RemoteStagingDir(appDir string, cfg Config, creds Credentials) string {
+	var fields []string
+	if cfg.Type == BackendS3 {
+		fields = []string{
+			string(cfg.Type), strings.TrimRight(strings.TrimSpace(cfg.S3Endpoint), "/"),
+			fmt.Sprint(cfg.S3UseSSL), strings.TrimSpace(cfg.S3Bucket),
+			strings.Trim(strings.TrimSpace(cfg.S3Prefix), "/"), strings.TrimSpace(creds.S3AccessKey),
+		}
+	} else {
+		fields = []string{
+			string(cfg.Type), strings.TrimRight(strings.TrimSpace(cfg.WebDAVURL), "/"),
+			strings.Trim(strings.TrimSpace(cfg.WebDAVPrefix), "/"), strings.TrimSpace(creds.WebDAVUser),
+		}
+	}
+	key, _ := json.Marshal(fields)
+	return filepath.Join(appDir, "sync-targets", fmt.Sprintf("%x", sha256.Sum256(key)), "staging")
 }
 
 // LoadConfig reads APP_DIR/sync-backend.json, returning DefaultConfig if absent.
 func LoadConfig(appDir string) Config {
-	def := DefaultConfig()
-	data, err := os.ReadFile(ConfigPath(appDir))
+	cfg, err := readConfig(appDir)
 	if err != nil {
-		return def
+		return DefaultConfig()
+	}
+	return cfg
+}
+
+// A missing config is normal for local sync. A damaged config must not silently
+// switch a scheduled remote sync to local mode.
+func readConfig(appDir string) (Config, error) {
+	data, err := os.ReadFile(ConfigPath(appDir))
+	if os.IsNotExist(err) {
+		return DefaultConfig(), nil
+	}
+	if err != nil {
+		return Config{}, err
 	}
 	var cfg Config
 	if err := json.Unmarshal(data, &cfg); err != nil {
-		return def
+		return Config{}, err
 	}
 	if cfg.Type == "" {
 		cfg.Type = BackendLocal
 	}
-	return cfg
+	return cfg, nil
 }
 
 // SaveConfig writes non-secret sync backend config atomically to APP_DIR/sync-backend.json.

@@ -297,3 +297,60 @@ func TestResolveAppMetaSafe(t *testing.T) {
 		t.Errorf("unexpected Terminal IconPNG size: %d bytes", len(term.IconPNG))
 	}
 }
+
+func TestDeleteAppRulePathVariants(t *testing.T) {
+	for _, line := range []string{
+		"app_options/com.example.App/ascii_mode: true",
+		"app_options/com.example.App: {ascii_mode: true}",
+		"app_options: {com.example.App: {ascii_mode: true}}",
+		"app_options: {com.example.App/ascii_mode: true}",
+	} {
+		t.Run(line, func(t *testing.T) {
+			dir := t.TempDir()
+			path := filepath.Join(dir, "squirrel.custom.yaml")
+			writeFixtureFile(t, path, "patch:\n  "+line+"\n  app_options/com.example.App2/ascii_mode: false\n")
+			cfg, err := ReadAppearanceSettings(dir)
+			if err != nil || len(cfg.AppRules) != 2 {
+				t.Fatalf("read %v %v", cfg.AppRules, err)
+			}
+			fp, err := SaveAppRule(path, &cfg.Fingerprint, "com.example.App", AppModeChinese)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if cfg, err = ReadAppearanceSettings(dir); err != nil || cfg.AppRules[0].Mode != AppModeChinese {
+				t.Fatalf("update %v %v", cfg.AppRules, err)
+			}
+			if _, err = SaveAppRule(path, &fp, "com.example.App", AppModeFollow); err != nil {
+				t.Fatal(err)
+			}
+			cfg, err = ReadAppearanceSettings(dir)
+			if err != nil || len(cfg.AppRules) != 1 || cfg.AppRules[0].BundleID != "com.example.App2" {
+				t.Fatalf("delete %v %v", cfg.AppRules, err)
+			}
+		})
+	}
+}
+
+func TestAppRuleDuplicateRepresentations(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "squirrel.custom.yaml")
+	writeFixtureFile(t, path, `patch:
+  app_options/com.example.Test/ascii_mode: true
+  app_options/com.example.Test: {ascii_mode: false, custom: 42}
+  app_options:
+    com.example.Test:
+      ascii_mode: false
+      inline: true
+`)
+	cfg, err := ReadAppearanceSettings(dir)
+	if err != nil || len(cfg.AppRules) != 1 || cfg.AppRules[0].Mode != AppModeEnglish {
+		t.Fatalf("inconsistent overrides: %v %v", cfg.AppRules, err)
+	}
+	if _, err = SaveAppRule(path, &cfg.Fingerprint, "com.example.Test", AppModeFollow); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil || strings.Contains(string(data), "ascii_mode") || !strings.Contains(string(data), "inline: true") || !strings.Contains(string(data), "custom: 42") {
+		t.Fatalf("unexpected delete: %s %v", data, err)
+	}
+}

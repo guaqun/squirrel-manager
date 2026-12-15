@@ -2,8 +2,6 @@ package catalog
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -61,6 +59,10 @@ type UpdatePlan struct {
 	Delete         []string // Obsolete upstream files (in old manifest, absent in staging)
 	Preserved      []string // Protected personal/state/userdb/unknown files untouched
 	StagingFiles   map[string]string
+	Unchanged      []string
+	Conflicts      []string          // Unmanaged name collisions and locally edited upstream files
+	hashes         map[string]string // All managed files after applying, including unchanged files
+	expected       map[string]rime.FileFingerprint
 }
 
 // UpdateReport summarizes a completed rime-ice install or upgrade.
@@ -173,21 +175,18 @@ func StageAndPlan(ctx context.Context, paths rime.Paths, src Source, onLine func
 	commit, date := readRepoCommitAndDate(ctx, gitBin, stagingDir)
 	oldCommit := readLocalRimeIceCommit(ctx, paths)
 
-	var oldManifestSet map[string]struct{}
-	isFirstInstall := true
-	if mdata, rerr := os.ReadFile(paths.ManifestPath()); rerr == nil {
-		var am rime.AppManifest
-		if json.Unmarshal(mdata, &am) == nil && len(am.Files) > 0 {
-			isFirstInstall = false
-			keys := make([]string, 0, len(am.Files))
-			for k := range am.Files {
-				keys = append(keys, k)
-			}
-			oldManifestSet = rime.NormalizeManifestSet(keys)
+	var old rime.AppManifest
+	if data, readErr := os.ReadFile(paths.ManifestPath()); readErr == nil {
+		if err := json.Unmarshal(data, &old); err != nil {
+			_ = os.RemoveAll(stagingDir)
+			return nil, fmt.Errorf("读取旧版上游清单失败: %w", err)
 		}
+	} else if !os.IsNotExist(readErr) {
+		_ = os.RemoveAll(stagingDir)
+		return nil, readErr
 	}
 
-	plan, err := BuildUpdatePlan(paths.RimeDir, stagingDir, oldManifestSet)
+	plan, err := BuildUpdatePlan(paths.RimeDir, stagingDir, old.Files)
 	if err != nil {
 		_ = os.RemoveAll(stagingDir)
 		return nil, err
@@ -196,13 +195,20 @@ func StageAndPlan(ctx context.Context, paths rime.Paths, src Source, onLine func
 	plan.OldCommit = oldCommit
 	plan.NewCommit = commit
 	plan.NewDate = date
-	plan.IsFirstInstall = isFirstInstall
+	plan.IsFirstInstall = len(old.Files) == 0
 	return plan, nil
 }
 
 // BuildUpdatePlan computes Add / Overwrite / Delete / Preserved sets between stagingDir and rimeDir
 // strictly using rime.ClassifyPath + rime.CanOverwrite + rime.CanDelete whitelist (Red Line #2).
-func BuildUpdatePlan(rimeDir, stagingDir string, oldManifestSet map[string]struct{}) (*UpdatePlan, error) {
+func BuildUpdatePlan(rimeDir, stagingDir string, oldFiles map[string]string) (*UpdatePlan, error) {
+	oldHashes := make(map[string]string, len(oldFiles))
+	var oldKeys []string
+	for path, hash := range oldFiles {
+		oldKeys = append(oldKeys, path)
+		oldHashes[strings.ToLower(path)] = hash
+	}
+	oldManifestSet := rime.NormalizeManifestSet(oldKeys)
 	stagingFiles := map[string]string{} // relSlash -> absStagingPath
 	var stagingKeys []string
 
@@ -225,6 +231,9 @@ func BuildUpdatePlan(rimeDir, stagingDir string, oldManifestSet map[string]struc
 		if filepath.Base(relSlash) == ".DS_Store" || strings.HasPrefix(lower, ".git") {
 			return nil
 		}
+		if !d.Type().IsRegular() {
+			return fmt.Errorf("暂存文件类型不支持: %s", relSlash)
+		}
 		stagingFiles[relSlash] = fullPath
 		stagingKeys = append(stagingKeys, relSlash)
 		return nil
@@ -237,6 +246,8 @@ func BuildUpdatePlan(rimeDir, stagingDir string, oldManifestSet map[string]struc
 	plan := &UpdatePlan{
 		StagingDir:   stagingDir,
 		StagingFiles: stagingFiles,
+		hashes:       map[string]string{},
+		expected:     map[string]rime.FileFingerprint{},
 	}
 
 	// 1. Determine Add vs Overwrite strictly via CanOverwrite whitelist
@@ -246,29 +257,68 @@ func BuildUpdatePlan(rimeDir, stagingDir string, oldManifestSet map[string]struc
 			// Never overwrite protected files (e.g. custom_phrase.txt, *.custom.yaml, user.yaml, etc.)
 			continue
 		}
-		dst := filepath.Join(rimeDir, filepath.FromSlash(rel))
-		if _, err := os.Stat(dst); err == nil {
-			plan.Overwrite = append(plan.Overwrite, rel)
-		} else {
-			plan.Add = append(plan.Add, rel)
+		src, err := rime.ReadFingerprint(stagingFiles[rel])
+		if err != nil {
+			return nil, err
 		}
+		if !src.Exists {
+			return nil, fmt.Errorf("暂存文件已消失: %s", rel)
+		}
+		dst := filepath.Join(rimeDir, rel)
+		if st, err := os.Lstat(dst); err == nil && !st.Mode().IsRegular() {
+			plan.Conflicts = append(plan.Conflicts, rel)
+			continue
+		} else if err != nil && !os.IsNotExist(err) {
+			return nil, err
+		}
+		local, err := rime.ReadFingerprint(dst)
+		if err != nil {
+			return nil, err
+		}
+		switch {
+		case !local.Exists:
+			plan.Add = append(plan.Add, rel)
+		case local.SHA256 == src.SHA256:
+			plan.Unchanged = append(plan.Unchanged, rel)
+		case oldHashes[strings.ToLower(rel)] == local.SHA256:
+			plan.Overwrite = append(plan.Overwrite, rel)
+		default:
+			// Never claim ownership of a colliding local file in the next manifest.
+			plan.Conflicts = append(plan.Conflicts, rel)
+			continue
+		}
+		plan.hashes[rel] = src.SHA256
+		plan.expected[rel] = local
 	}
 
-	// 2. Determine Delete strictly via oldManifestSet + CanDelete whitelist
-	if len(oldManifestSet) > 0 {
-		for oldRel := range oldManifestSet {
-			if _, stillInNew := newManifestSet[oldRel]; stillInNew {
-				continue
-			}
-			cat := rime.ClassifyPath(oldRel, oldManifestSet)
-			if !rime.CanDelete(cat) {
-				continue
-			}
-			dst := filepath.Join(rimeDir, filepath.FromSlash(oldRel))
-			if info, err := os.Stat(dst); err == nil && !info.IsDir() {
-				plan.Delete = append(plan.Delete, oldRel)
-			}
+	// Delete only previously managed files with the original content.
+	for rel, hash := range oldFiles {
+		lower := strings.ToLower(rel)
+		if _, ok := newManifestSet[lower]; ok || !rime.CanDelete(rime.ClassifyPath(rel, oldManifestSet)) {
+			continue
 		}
+		dst := filepath.Join(rimeDir, rel)
+		st, err := os.Lstat(dst)
+		if os.IsNotExist(err) {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		if !st.Mode().IsRegular() {
+			plan.Conflicts = append(plan.Conflicts, rel)
+			continue
+		}
+		local, err := rime.ReadFingerprint(dst)
+		if err != nil {
+			return nil, err
+		}
+		if local.SHA256 != hash {
+			plan.Conflicts = append(plan.Conflicts, rel)
+			continue
+		}
+		plan.Delete = append(plan.Delete, rel)
+		plan.expected[rel] = local
 	}
 
 	// 3. Count all protected existing files in RIME_DIR as Preserved
@@ -304,6 +354,8 @@ func BuildUpdatePlan(rimeDir, stagingDir string, oldManifestSet map[string]struc
 		})
 	}
 
+	plan.Preserved = append(plan.Preserved, plan.Conflicts...)
+	sort.Strings(plan.Conflicts)
 	sort.Strings(plan.Add)
 	sort.Strings(plan.Overwrite)
 	sort.Strings(plan.Delete)
@@ -330,6 +382,15 @@ func ApplyUpdatePlan(paths rime.Paths, plan *UpdatePlan, onLine func(string)) (U
 	extraUpstream = append(extraUpstream, plan.Overwrite...)
 	extraUpstream = append(extraUpstream, plan.Delete...)
 
+	added := make(map[string]string, len(plan.Add))
+	for _, rel := range plan.Add {
+		if _, err := os.Lstat(filepath.Join(paths.RimeDir, rel)); err == nil {
+			return UpdateReport{}, fmt.Errorf("%s: %w", rel, rime.ErrExternalModified)
+		} else if !os.IsNotExist(err) {
+			return UpdateReport{}, err
+		}
+		added[rel] = plan.hashes[rel]
+	}
 	logLine("正在创建更新前自动快照…")
 	snapInfo, err := snapshot.Create(paths, snapshot.CreateOptions{
 		Type:               snapshot.TypeConfig,
@@ -337,9 +398,20 @@ func ApplyUpdatePlan(paths rime.Paths, plan *UpdatePlan, onLine func(string)) (U
 		Reason:             "雾凇更新前",
 		RimeIceCommit:      plan.OldCommit,
 		ExtraUpstreamPaths: extraUpstream,
+		Update:             &snapshot.UpdateDelta{Added: added},
 	})
 	if err != nil {
 		return UpdateReport{}, fmt.Errorf("创建更新前快照失败，已中止更新: %w", err)
+	}
+	// Refuse a partial backup, e.g. a dictionary directory that could not be traversed.
+	backedUp := make(map[string]string, len(snapInfo.Files))
+	for _, f := range snapInfo.Files {
+		backedUp[strings.ToLower(f.RelPath)] = f.SHA256
+	}
+	for _, rel := range extraUpstream {
+		if backedUp[strings.ToLower(rel)] != plan.expected[rel].SHA256 {
+			return UpdateReport{}, fmt.Errorf("更新前快照缺少文件或内容已变更 %s: %w", rel, rime.ErrExternalModified)
+		}
 	}
 	logLine("已创建更新前快照：" + snapInfo.ID)
 
@@ -354,27 +426,22 @@ func ApplyUpdatePlan(paths rime.Paths, plan *UpdatePlan, onLine func(string)) (U
 	newManifestSet := rime.NormalizeManifestSet(newManifestKeys)
 
 	// 2. Copy Add + Overwrite files atomically (re-verifying CanOverwrite)
-	manifestHashes := make(map[string]string, len(plan.Add)+len(plan.Overwrite))
 	copyList := make([]string, 0, len(plan.Add)+len(plan.Overwrite))
 	copyList = append(copyList, plan.Add...)
 	copyList = append(copyList, plan.Overwrite...)
 
+	var copier rime.FileCopier
 	for _, rel := range copyList {
 		cat := rime.ClassifyPath(rel, newManifestSet)
 		if !rime.CanOverwrite(cat) {
 			continue
 		}
 		srcPath := plan.StagingFiles[rel]
-		data, rerr := os.ReadFile(srcPath)
-		if rerr != nil {
-			return UpdateReport{SnapshotID: snapInfo.ID}, fmt.Errorf("读取暂存文件 %s 失败: %w", rel, rerr)
-		}
-		dstPath := filepath.Join(paths.RimeDir, filepath.FromSlash(rel))
-		if werr := rime.AtomicWriteFile(dstPath, data, 0o644); werr != nil {
+		dstPath := filepath.Join(paths.RimeDir, rel)
+		expected := plan.expected[rel]
+		if _, _, werr := copier.Copy(srcPath, dstPath, plan.hashes[rel], &expected); werr != nil {
 			return UpdateReport{SnapshotID: snapInfo.ID}, fmt.Errorf("复制文件 %s 失败: %w", rel, werr)
 		}
-		sum := sha256.Sum256(data)
-		manifestHashes[rel] = hex.EncodeToString(sum[:])
 	}
 
 	// 3. Remove obsolete upstream files (re-verifying CanDelete)
@@ -386,9 +453,17 @@ func ApplyUpdatePlan(paths rime.Paths, plan *UpdatePlan, onLine func(string)) (U
 			continue
 		}
 		dstPath := filepath.Join(paths.RimeDir, filepath.FromSlash(rel))
-		if err := os.Remove(dstPath); err == nil {
-			deleted++
+		fp, err := rime.ReadFingerprint(dstPath)
+		if err != nil {
+			return UpdateReport{SnapshotID: snapInfo.ID}, err
 		}
+		if !fp.Equals(plan.expected[rel]) {
+			return UpdateReport{SnapshotID: snapInfo.ID}, fmt.Errorf("%s: %w", rel, rime.ErrExternalModified)
+		}
+		if err := os.Remove(dstPath); err != nil {
+			return UpdateReport{SnapshotID: snapInfo.ID}, err
+		}
+		deleted++
 	}
 
 	// 4. Write new APP_DIR/manifest.json
@@ -397,7 +472,7 @@ func ApplyUpdatePlan(paths rime.Paths, plan *UpdatePlan, onLine func(string)) (U
 		Commit:    plan.NewCommit,
 		Date:      plan.NewDate,
 		UpdatedAt: time.Now().Format(time.RFC3339),
-		Files:     manifestHashes,
+		Files:     plan.hashes,
 	}
 	mBytes, err := json.MarshalIndent(manifest, "", "  ")
 	if err != nil {

@@ -45,10 +45,11 @@ type syncStateStore struct {
 
 // RemoteSyncResult summarizes a completed remote Pull -> Local Rime Merge -> Push cycle.
 type RemoteSyncResult struct {
-	Pulled          int
-	Pushed          int
-	Skipped         int
-	LocalSyncResult rime.SyncResult
+	Pulled                   int
+	Pushed                   int
+	Skipped                  int
+	LocalSyncResult          rime.SyncResult
+	pulledFiles, pushedFiles []string
 }
 
 // NewRemoteClient constructs the appropriate RemoteClient (S3 or WebDAV) from Config + Credentials.
@@ -63,14 +64,14 @@ func NewRemoteClient(cfg Config, creds Credentials) (RemoteClient, error) {
 	}
 }
 
-// RunRemoteSync executes the safe multi-device bidirectional sync pipeline:
+// runRemoteSync executes the safe multi-device bidirectional sync pipeline:
 // 1. TestConnection
-// 2. Pull other devices' subdirectories into APP_DIR/sync-staging (atomic writes, incremental skip)
-// 3. Run local Squirrel --sync merge against APP_DIR/sync-staging
-// 4. Push changed files from APP_DIR/sync-staging/<localDeviceID>/ to remote
-func RunRemoteSync(
+// 2. Pull other devices' subdirectories into stagingDir (atomic writes, incremental skip)
+// 3. Run local Squirrel --sync merge against stagingDir
+// 4. Push changed files from stagingDir/<localDeviceID>/ to remote
+func runRemoteSync(
 	ctx context.Context,
-	paths rime.Paths,
+	stagingDir string,
 	client RemoteClient,
 	localDeviceID string,
 	localSyncFn func(ctx context.Context, stagingDir string) rime.SyncResult,
@@ -79,8 +80,8 @@ func RunRemoteSync(
 	if client == nil {
 		return RemoteSyncResult{}, errors.New("远端同步客户端未初始化")
 	}
-	if strings.TrimSpace(localDeviceID) == "" {
-		return RemoteSyncResult{}, errors.New("设备标识（installation_id）不能为空")
+	if !rime.ValidInstallationID(localDeviceID) {
+		return RemoteSyncResult{}, errors.New("设备标识（installation_id）无效")
 	}
 	step := func(msg string) {
 		if onStep != nil {
@@ -88,12 +89,12 @@ func RunRemoteSync(
 		}
 	}
 
-	stagingDir := StagingDir(paths.AppDir)
+	statePath := stagingDir + ".json"
 	if err := os.MkdirAll(stagingDir, 0o755); err != nil {
 		return RemoteSyncResult{}, fmt.Errorf("创建本地中转目录失败: %w", err)
 	}
 
-	state := loadSyncState(paths.AppDir)
+	state := loadSyncState(statePath)
 	var summary RemoteSyncResult
 
 	// Step 1: Test connection
@@ -108,13 +109,18 @@ func RunRemoteSync(
 	if err != nil {
 		return summary, fmt.Errorf("步骤 2/4 失败（列举远端文件失败，本地目录未受影响）: %w", err)
 	}
+	remoteSizes := make(map[string]int64)
 	for _, obj := range objects {
 		rel := strings.TrimPrefix(filepath.ToSlash(obj.RelPath), "/")
-		if rel == "" || strings.Contains(rel, "..") {
+		if !filepath.IsLocal(rel) || filepath.Clean(rel) != rel || strings.Contains(rel, "..") {
 			continue
 		}
 		firstSeg, _, hasSlash := strings.Cut(rel, "/")
-		if !hasSlash || firstSeg == "" || firstSeg == localDeviceID {
+		if strings.EqualFold(firstSeg, localDeviceID) {
+			remoteSizes[rel] = obj.Size
+			continue
+		}
+		if !hasSlash || firstSeg == "" {
 			// Skip root files and our own device directory during Pull
 			continue
 		}
@@ -137,6 +143,9 @@ func RunRemoteSync(
 			LastModified: obj.LastModified.Unix(),
 		}
 		summary.Pulled++
+		if len(summary.pulledFiles) < HistoryFileLimit {
+			summary.pulledFiles = append(summary.pulledFiles, rel)
+		}
 	}
 
 	// Step 3: Local Squirrel --sync merge
@@ -155,14 +164,19 @@ func RunRemoteSync(
 	// Step 4: Push changed files from localDeviceID subdirectory
 	step("步骤 4/4：正在推送本机变更文件到远端…")
 	localDevDir := filepath.Join(stagingDir, localDeviceID)
-	if info, serr := os.Stat(localDevDir); serr == nil && info.IsDir() {
+	if info, serr := os.Stat(localDevDir); serr != nil && !os.IsNotExist(serr) {
+		return summary, serr
+	} else if serr == nil && info.IsDir() {
 		walkErr := filepath.WalkDir(localDevDir, func(fullPath string, d fs.DirEntry, werr error) error {
-			if werr != nil || d.IsDir() || d.Name() == ".DS_Store" {
+			if werr != nil {
+				return werr
+			}
+			if !d.Type().IsRegular() || d.Name() == ".DS_Store" {
 				return nil
 			}
 			relFromStaging, rerr := filepath.Rel(stagingDir, fullPath)
 			if rerr != nil {
-				return nil
+				return rerr
 			}
 			relSlash := filepath.ToSlash(relFromStaging)
 			data, rerr := os.ReadFile(fullPath)
@@ -173,7 +187,8 @@ func RunRemoteSync(
 			hashHex := hex.EncodeToString(sum[:])
 
 			prev, hasPrev := state.Files["push:"+relSlash]
-			if hasPrev && prev.SHA256 == hashHex && prev.Size == int64(len(data)) {
+			remoteSize, exists := remoteSizes[relSlash]
+			if exists && remoteSize == int64(len(data)) && hasPrev && prev.SHA256 == hashHex && prev.Size == int64(len(data)) {
 				summary.Skipped++
 				return nil
 			}
@@ -185,16 +200,18 @@ func RunRemoteSync(
 				Size:   int64(len(data)),
 			}
 			summary.Pushed++
+			if len(summary.pushedFiles) < HistoryFileLimit {
+				summary.pushedFiles = append(summary.pushedFiles, relSlash)
+			}
 			return nil
 		})
 		if walkErr != nil {
-			_ = saveSyncState(paths.AppDir, state)
+			_ = saveSyncState(statePath, state)
 			return summary, fmt.Errorf("步骤 4/4 失败（推送到远端失败，本地中转目录完好）: %w", walkErr)
 		}
 	}
 
-	_ = saveSyncState(paths.AppDir, state)
-	return summary, nil
+	return summary, saveSyncState(statePath, state)
 }
 
 func sameRemoteRecord(prev syncFileRecord, obj RemoteObject) bool {
@@ -215,9 +232,9 @@ func fileExists(p string) bool {
 	return err == nil && !info.IsDir()
 }
 
-func loadSyncState(appDir string) syncStateStore {
+func loadSyncState(statePath string) syncStateStore {
 	st := syncStateStore{Files: map[string]syncFileRecord{}}
-	data, err := os.ReadFile(StatePath(appDir))
+	data, err := os.ReadFile(statePath)
 	if err != nil {
 		return st
 	}
@@ -228,10 +245,10 @@ func loadSyncState(appDir string) syncStateStore {
 	return st
 }
 
-func saveSyncState(appDir string, st syncStateStore) error {
+func saveSyncState(statePath string, st syncStateStore) error {
 	data, err := json.MarshalIndent(st, "", "  ")
 	if err != nil {
 		return err
 	}
-	return rime.AtomicWriteFile(StatePath(appDir), data, 0o644)
+	return rime.AtomicWriteFile(statePath, data, 0o644)
 }
