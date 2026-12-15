@@ -19,6 +19,7 @@ import (
 	"squirrel-manager/internal/catalog"
 	"squirrel-manager/internal/doctor"
 	"squirrel-manager/internal/rime"
+	"squirrel-manager/internal/runner"
 	"squirrel-manager/internal/snapshot"
 	"squirrel-manager/internal/syncbackend"
 )
@@ -198,6 +199,11 @@ type State struct {
 	ConfirmRestoreSyncDev *ui.Signal[bool]
 	PendingRestoreSyncDev *ui.Signal[rime.SyncDeviceBackup]
 
+	// Network proxy settings (for brew / git)
+	ProxyMode           *ui.Signal[int] // 0=system, 1=manual, 2=direct
+	ProxyManualURL      *ui.Signal[string]
+	DetectedSystemProxy *ui.Signal[string]
+
 	// Log drawer (command logs + Squirrel runtime logs)
 	LogOpen            *ui.Signal[bool]
 	LogTab             *ui.Signal[int]
@@ -222,6 +228,16 @@ func NewState() *State {
 	defAdj := rime.DefaultThemeAdjustments()
 	defTheme := rime.FindBuiltinTheme(rime.BaseThemeCreamOrange)
 	backRGB, backAlpha := rime.SplitColorAlpha(defTheme.Light.BackColor)
+
+	netCfg := runner.LoadNetworkConfig(paths.AppDir)
+	runner.SetActiveNetworkConfig(netCfg)
+	proxyModeIdx := 0
+	switch netCfg.Mode {
+	case runner.ProxyModeManual:
+		proxyModeIdx = 1
+	case runner.ProxyModeDirect:
+		proxyModeIdx = 2
+	}
 
 	return &State{
 		Paths:                  paths,
@@ -332,6 +348,9 @@ func NewState() *State {
 		OtherSyncDevices:       ui.NewSignalFunc([]rime.SyncDeviceBackup(nil), nil),
 		ConfirmRestoreSyncDev:  ui.NewSignal(false),
 		PendingRestoreSyncDev:  ui.NewSignalFunc(rime.SyncDeviceBackup{}, nil),
+		ProxyMode:              ui.NewSignal(proxyModeIdx),
+		ProxyManualURL:         ui.NewSignal(netCfg.ManualURL),
+		DetectedSystemProxy:    ui.NewSignal("检测中…"),
 		LogOpen:                ui.NewSignal(false),
 		LogTab:                 ui.NewSignal(0),
 		Logs:                   ui.NewSignalFunc([]LogEntry(nil), nil),
@@ -547,6 +566,7 @@ func (st *State) Refresh(c *ui.Context) {
 			st.Loading.Set(false)
 			st.appendLog("本地环境检测", formatDetectSummary(snap, rep), false)
 			st.PreloadAppIcons(c, appCfg.AppRules)
+			st.RefreshSystemProxy(c)
 		})
 	}()
 }
@@ -2465,4 +2485,46 @@ func formatDetectSummary(snap rime.EnvironmentSnapshot, rep doctor.Report) strin
 		" · 检查项: 正常 " + strconv.Itoa(rep.OKCount) +
 		" / 警告 " + strconv.Itoa(rep.WarnCount) +
 		" / 错误 " + strconv.Itoa(rep.ErrorCount)
+}
+
+func (st *State) RefreshSystemProxy(c *ui.Context) {
+	go func() {
+		sys := runner.DetectSystemProxy(context.Background())
+		summary := sys.Summary()
+		if c != nil {
+			c.Post(func() {
+				st.DetectedSystemProxy.Set(summary)
+			})
+		}
+	}()
+}
+
+func (st *State) SaveProxySettings(c *ui.Context) {
+	mode := runner.ProxyModeSystem
+	switch st.ProxyMode.Peek() {
+	case 1:
+		mode = runner.ProxyModeManual
+	case 2:
+		mode = runner.ProxyModeDirect
+	}
+	cfg := runner.NetworkConfig{
+		Mode:      mode,
+		ManualURL: strings.TrimSpace(st.ProxyManualURL.Peek()),
+	}
+	if err := runner.SaveNetworkConfig(st.Paths.AppDir, cfg); err != nil {
+		c.Toast("保存代理失败：" + err.Error())
+		return
+	}
+	// Reload normalized manual URL if valid
+	if mode == runner.ProxyModeManual {
+		st.ProxyManualURL.Set(runner.ActiveNetworkConfig().ManualURL)
+	}
+	label := "跟随系统代理"
+	if mode == runner.ProxyModeManual {
+		label = "手动代理 " + runner.RedactProxyURL(runner.ActiveNetworkConfig().ManualURL)
+	} else if mode == runner.ProxyModeDirect {
+		label = "直连（不使用代理）"
+	}
+	st.appendLog("网络代理设置", label, false)
+	c.Toast("已保存网络代理：" + label)
 }

@@ -89,7 +89,9 @@ func CheckUpdate(ctx context.Context, paths rime.Paths, repoURL string) UpdateCh
 
 	cctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
-	out, err := exec.CommandContext(cctx, gitBin, "ls-remote", repoURL, "HEAD").Output()
+	cmd := exec.CommandContext(cctx, gitBin, "ls-remote", repoURL, "HEAD")
+	cmd.Env, _ = runner.BuildExternalNetworkEnv(cctx, nil)
+	out, err := cmd.Output()
 	if err != nil {
 		return UpdateCheckResult{
 			LocalCommit: localCommit,

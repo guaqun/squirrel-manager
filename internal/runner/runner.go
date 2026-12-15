@@ -5,19 +5,18 @@ import (
 	"context"
 	"fmt"
 	"io"
-	"os"
 	"os/exec"
 	"strings"
 	"sync"
 )
 
 // RunStreaming executes a command with context cancellation and streams merged stdout/stderr
-// lines to onLine. Returns the combined output (redacted if homeDir != "") and any error.
+// lines to onLine. It automatically applies the configured network proxy env (system/manual/direct)
+// and redacts homeDir from logs.
 func RunStreaming(ctx context.Context, name string, args []string, extraEnv []string, homeDir string, onLine func(string)) (string, error) {
 	cmd := exec.CommandContext(ctx, name, args...)
-	if len(extraEnv) > 0 {
-		cmd.Env = append(os.Environ(), extraEnv...)
-	}
+	env, proxySummary := BuildExternalNetworkEnv(ctx, extraEnv)
+	cmd.Env = env
 
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
@@ -29,7 +28,7 @@ func RunStreaming(ctx context.Context, name string, args []string, extraEnv []st
 	}
 
 	if onLine != nil {
-		onLine(RedactHome(FormatCommand(name, args), homeDir))
+		onLine(RedactHome(FormatCommand(name, args), homeDir) + " [" + proxySummary + "]")
 	}
 
 	if err := cmd.Start(); err != nil {

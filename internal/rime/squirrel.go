@@ -89,10 +89,10 @@ func CheckSquirrelUpdate(ctx context.Context, brewPath string) (UpdateCheckStatu
 	if brewPath == "" {
 		return UpdateNotBrew, ""
 	}
-	brewEnv := append(os.Environ(),
+	brewEnv, _ := runner.BuildExternalNetworkEnv(ctx, []string{
 		"HOMEBREW_NO_AUTO_UPDATE=1",
 		"HOMEBREW_NO_ENV_HINTS=1",
-	)
+	})
 
 	// 1. Local-only check: is squirrel-app installed via Homebrew cask?
 	listCtx, listCancel := context.WithTimeout(ctx, 5*time.Second)
