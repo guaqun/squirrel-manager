@@ -66,7 +66,7 @@ Windows / Linux 暂未提供预编译包，尚未实机测试，请自行从源�
 - **方案与词库**：雾凇拼音 `git ls-remote` 检查更新、暂存下载与变更计划确认、安全复制升级与更新报告；已安装方案勾选启用与排序（写入 `default.custom.yaml → schema_list`）；词库与脚本构成统计。
 - **输入设置**：每页候选数（3–10）、左/右 Shift 切中英文行为、动态解析当前方案开关（写入前自动复核下标防错位）。
 - **我的词（自定义短语）**：自动跟随 `custom_phrase/user_dict` 别名；搜索、增删改（删除二次确认）、同词同编码重复定位、批量粘贴导入、导出 txt；完整保留注释、空行、额外列与 CRLF/LF 行尾。
-- **外观与按键**：内置「奶油橙 / 清透蓝」Light & Dark 四套配色，仅管理 `squirrel_manager_light` / `squirrel_manager_dark` 托管块，绝不修改或删除自有主题，支持浅/深自有主题独立切回；实时近似候选条预览；按 App 默认中/英文规则（支持常用应用一键配置与选择 `.app` 自动读取 `CFBundleIdentifier`）。
+- **外观与按键**：主题画廊内置 10 套浅/深配对预设（奶油橙、清透蓝、抹茶玉、樱花粉、紫雾、石墨、北欧霜、沙丘、Catppuccin、朱砂墨），卡片预览一键应用；自定义配色编辑器逐项取色（含透明度）、排版细项（字体、字号、圆角、边框、间距、横竖排）、壁纸取色生成配色、主题 YAML 导入导出。仅管理 `squirrel_manager_light` / `squirrel_manager_dark` 托管块，绝不修改或删除自有主题，支持浅/深自有主题独立切回；实时近似候选条预览；按 App 默认中/英文规则（支持常用应用一键配置与选择 `.app` 自动读取 `CFBundleIdentifier`）。
 - **备份与同步**：
   - 配置快照（自动排除大词库与 >2MB 未知文件，保留 `lua/` / `opencc/` 小脚本，支持查看详情与排除清单）与完整快照（含 `*.userdb`，运行中强提示一致性风险且恢复时拦截运行中覆盖）。
   - 三种同步方式：**本地目录 / 本机网盘**（自动探测推荐 iCloud Drive、坚果云、OneDrive、Dropbox、Syncthing）、**S3**（Go 原生 `minio-go`，兼容 R2 / OSS / COS / MinIO）、**WebDAV**（标准 HTTP `PROPFIND`/`MKCOL`/`GET`/`PUT`）；S3/WebDAV 凭证通过 macOS Security.framework 原生 API 存入钥匙串，绝不落明文、不进进程命令行参数。
